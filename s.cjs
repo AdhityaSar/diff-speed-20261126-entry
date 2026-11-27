@@ -1,10 +1,8 @@
 'use strict';
-const v8 = require('node:v8');
-v8.setFlagsFromString('--no-incremental-marking --no-wasm-tier-up');
+require('node:v8').setFlagsFromString('--no-incremental-marking --liftoff-only --no-wasm-tier-up');
 
 const fs = require('node:fs');
-const wasmBytes = fs.readFileSync(__dirname + '/diff.wasm');
-const inst = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes));
+const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(__dirname + '/fast.wasm')));
 const { memory, alloc_io, get_out_ptr, get_out_len, get_consumed, stream_next_case } = inst.exports;
 
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR || '/input';
@@ -13,8 +11,8 @@ const inPath = INPUT_DIR + '/cases.json';
 const outPath = OUTPUT_DIR + '/answers.json';
 
 function runStreaming() {
-  const IN_CAP = 2800 * 1024;
-  const OUT_CAP = 768 * 1024;
+  const IN_CAP = 4 * 1024 * 1024;
+  const OUT_CAP = 1024 * 1024;
   const inPtr = alloc_io(IN_CAP, OUT_CAP);
   const inFd = fs.openSync(inPath, 'r');
   const outFd = fs.openSync(outPath, 'w', 0o644);
