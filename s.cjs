@@ -13,8 +13,8 @@ const inPath = INPUT_DIR + '/cases.json';
 const outPath = OUTPUT_DIR + '/answers.json';
 
 function runStreaming() {
-  const IN_CAP = 3 * 1024 * 1024;
-  const OUT_CAP = 1536 * 1024;
+  const IN_CAP = 2800 * 1024;
+  const OUT_CAP = 768 * 1024;
   const inPtr = alloc_io(IN_CAP, OUT_CAP);
   const inFd = fs.openSync(inPath, 'r');
   const outFd = fs.openSync(outPath, 'w', 0o644);
