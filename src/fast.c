@@ -359,6 +359,44 @@ static int diff_lockstep_json(const uint8_t *buf,
   uint32_t myers_scratch = cur;
   ensure_mem(myers_scratch + 128u * 1024u);
 
+  uint32_t origOldEnd = oldEnd;
+  // Strip exact common suffix of lines BEFORE lockstep (matches makefun-diff 1.0.0's suffix strip!)
+  int32_t suffix_lines = 0;
+  {
+    uint32_t sA = oldEnd, sB = newEnd;
+    while (sA > oldStart && sB > newStart && buf[sA - 1] == buf[sB - 1]) { sA--; sB--; }
+    // Advance sA (and sB by same delta) to the start of the first FULL matching line in the suffix
+    if (sA < oldEnd) {
+      if (sA > oldStart || sB > newStart) {
+        // Check if sA is already at a line start (either sA == oldStart or preceded by unescaped `\n`)
+        uint32_t lsA = rewind_to_line_start(buf, oldStart, sA);
+        uint32_t lsB = rewind_to_line_start(buf, newStart, sB);
+        if (lsA != sA || lsB != sB) {
+          // Advance past the current partial line to the next `\n`
+          uint32_t q = sA;
+          while (q < oldEnd) {
+            if (buf[q] == '\\') {
+              if (q + 1 >= oldEnd) return 0;
+              if (buf[q + 1] == 'n') { q += 2; break; }
+              if (buf[q + 1] == 'u' || buf[q + 1] == '/') return 0;
+              q += 2;
+            } else q++;
+          }
+          uint32_t adv = q - sA;
+          sA += adv; sB += adv;
+        }
+      }
+      if (sA < oldEnd) {
+        int32_t snl = count_nl_scalar(buf, sA, oldEnd);
+        if (snl < 0) return 0;
+        uint32_t ls = rewind_to_line_start(buf, sA, oldEnd);
+        suffix_lines = snl + (ls < oldEnd ? 1 : 0);
+        oldEnd = sA;
+        newEnd = sB;
+      }
+    }
+  }
+
   uint32_t pA = oldStart, pB = newStart;
   int32_t lineA = 0, lineB = 0, kept_since_change = 1000000;
   LineSpan trailing_buf[6];
@@ -576,7 +614,14 @@ static int diff_lockstep_json(const uint8_t *buf,
       }
 
       MyersCtx ctx = { runs, 0 };
-      myers_gap(&ctx, idA, sync_ia, idB, sync_ib, myers_scratch);
+      if (reached_eof) {
+        int32_t suf = 0;
+        while (suf < sync_ia && suf < sync_ib && idA[sync_ia - 1 - suf] == idB[sync_ib - 1 - suf]) suf++;
+        myers_gap(&ctx, idA, sync_ia - suf, idB, sync_ib - suf, myers_scratch);
+        if (suf > 0) emit_run(&ctx, OP_KEEP, suf);
+      } else {
+        myers_gap(&ctx, idA, sync_ia, idB, sync_ib, myers_scratch);
+      }
 
       int32_t o = 0, p = 0; uint32_t r = 0;
       while (r < ctx.runs_len) {
@@ -631,10 +676,6 @@ static int diff_lockstep_json(const uint8_t *buf,
       }
 
       if (reached_eof) {
-        if (hb.active) {
-          for (uint32_t t = 0; t < 3 && t < trailing_cnt; t++) { hb_push(&hb, '=', trailing_buf[t]); hb.hunk_old_end++; hb.hunk_new_end++; }
-          hb_flush(&hb);
-        }
         lineA += sync_ia; lineB += sync_ib;
         break;
       }
@@ -644,9 +685,23 @@ static int diff_lockstep_json(const uint8_t *buf,
   }
 
   if (hb.active) {
-    for (uint32_t t = 0; t < 3 && t < trailing_cnt; t++) { hb_push(&hb, '=', trailing_buf[t]); hb.hunk_old_end++; hb.hunk_new_end++; }
+    int32_t emitted = 0;
+    for (uint32_t t = 0; t < trailing_cnt && emitted < 3; t++) {
+      hb_push(&hb, '=', trailing_buf[t]); hb.hunk_old_end++; hb.hunk_new_end++; emitted++;
+    }
+    int32_t need = 3 - emitted;
+    if (need > 0 && suffix_lines > 0) {
+      uint32_t sp = oldEnd; LineSpan tmpL[3]; uint64_t tmpH[3];
+      int32_t sc = scan_k_json_lines(buf, oldEnd, origOldEnd, tmpL, tmpH, (uint32_t)need, &sp);
+      if (sc < 0) return 0;
+      for (int32_t t = 0; t < sc && t < need; t++) {
+        hb_push(&hb, '=', tmpL[t]); hb.hunk_old_end++; hb.hunk_new_end++;
+      }
+    }
     hb_flush(&hb);
   }
+  lineA += suffix_lines;
+  lineB += suffix_lines;
   out_byte('"');
   if (is_last) out_byte(']');
   if (g_out_overflow || hb.overflow) return 0;
