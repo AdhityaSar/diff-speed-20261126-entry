@@ -30,9 +30,7 @@ static inline void copy_bytes(uint8_t *dst, const uint8_t *src, uint32_t n) {
 static inline int eq_bytes(const uint8_t *a, const uint8_t *b, uint32_t n) {
   uint32_t i = 0;
   for (; i + 16 <= n; i += 16) {
-    v128_t va = wasm_v128_load(a + i);
-    v128_t vb = wasm_v128_load(b + i);
-    if (!wasm_i8x16_all_true(wasm_i8x16_eq(va, vb))) return 0;
+    if (!wasm_i8x16_all_true(wasm_i8x16_eq(wasm_v128_load(a + i), wasm_v128_load(b + i)))) return 0;
   }
   for (; i + 8 <= n; i += 8) {
     if (*(const uint64_t *)(a + i) != *(const uint64_t *)(b + i)) return 0;
@@ -43,18 +41,25 @@ static inline int eq_bytes(const uint8_t *a, const uint8_t *b, uint32_t n) {
   return 1;
 }
 
-static inline uint64_t hash_bytes(const uint8_t *p, uint32_t n) {
-  uint64_t h = 0x9e3779b97f4a7c15ULL ^ (uint64_t)n;
-  uint32_t i = 0;
-  for (; i + 8 <= n; i += 8) {
-    h = (h ^ *(const uint64_t *)(p + i)) * 0xbf58476d1ce4e5b9ULL;
-  }
-  if (i + 4 <= n) {
-    h = (h ^ (uint64_t)(*(const uint32_t *)(p + i))) * 0xbf58476d1ce4e5b9ULL;
-    i += 4;
-  }
-  for (; i < n; i++) {
-    h = (h ^ (uint64_t)p[i]) * 0x94d049bb133111ebULL;
+// O(1) fast 64-bit hash: samples head, middle, and tail words + length.
+// Exact equality is always verified by eq_bytes on hash match.
+static inline uint64_t hash_o1(const uint8_t *p, uint32_t n) {
+  uint64_t h = (uint64_t)n * 0x9e3779b97f4a7c15ULL;
+  if (n >= 8) {
+    uint64_t w0 = *(const uint64_t *)(p);
+    uint64_t w1 = *(const uint64_t *)(p + ((n - 8) >> 1));
+    uint64_t w2 = *(const uint64_t *)(p + n - 8);
+    h ^= w0 * 0xbf58476d1ce4e5b9ULL;
+    h = (h ^ w1) * 0x94d049bb133111ebULL;
+    h = (h ^ w2) * 0xbf58476d1ce4e5b9ULL;
+  } else if (n >= 4) {
+    uint64_t w0 = *(const uint32_t *)(p);
+    uint64_t w1 = *(const uint32_t *)(p + n - 4);
+    h = (h ^ w0 ^ (w1 << 32)) * 0xbf58476d1ce4e5b9ULL;
+  } else {
+    uint64_t w = 0;
+    for (uint32_t i = 0; i < n; i++) w = (w << 8) | p[i];
+    h = (h ^ w) * 0xbf58476d1ce4e5b9ULL;
   }
   h ^= h >> 30;
   h *= 0xbf58476d1ce4e5b9ULL;
@@ -78,7 +83,7 @@ typedef struct {
 } ChangeRun;
 
 typedef struct {
-  uint8_t kind; // 0 = KEEP, 1 = DELETE, 2 = INSERT
+  uint8_t kind;
   int32_t count;
 } EditRun;
 
@@ -90,6 +95,7 @@ static uint32_t g_out_ptr = 0;
 static uint32_t g_out_cap = 0;
 static uint32_t g_out_len = 0;
 static uint32_t g_scratch_base = 0;
+static uint32_t g_consumed = 0;
 
 static inline uint32_t align8(uint32_t x) { return (x + 7u) & ~7u; }
 
@@ -101,47 +107,49 @@ uint32_t alloc_io(uint32_t in_size, uint32_t out_cap) {
   g_out_ptr = g_in_ptr + g_in_cap;
   g_out_cap = align8(out_cap + 64u);
   g_scratch_base = g_out_ptr + g_out_cap;
-  ensure_mem(g_scratch_base + 4u * 1024u * 1024u);
+  ensure_mem(g_scratch_base + 2u * 1024u * 1024u);
   return g_in_ptr;
 }
 
-__attribute__((export_name("get_out_ptr")))
-uint32_t get_out_ptr(void) { return g_out_ptr; }
-
-__attribute__((export_name("get_out_len")))
-uint32_t get_out_len(void) { return g_out_len; }
+__attribute__((export_name("get_out_ptr"))) uint32_t get_out_ptr(void) { return g_out_ptr; }
+__attribute__((export_name("get_out_len"))) uint32_t get_out_len(void) { return g_out_len; }
+__attribute__((export_name("get_consumed"))) uint32_t get_consumed(void) { return g_consumed; }
 
 static uint8_t *g_out_buf;
 static uint32_t g_out_pos;
+static int g_out_overflow;
 
 static inline void out_byte(uint8_t c) {
-  g_out_buf[g_out_pos++] = c;
+  if (g_out_pos < g_out_cap) g_out_buf[g_out_pos++] = c;
+  else g_out_overflow = 1;
 }
 
 static inline void out_bytes(const uint8_t *p, uint32_t n) {
-  copy_bytes(g_out_buf + g_out_pos, p, n);
-  g_out_pos += n;
+  if (g_out_pos + n <= g_out_cap) {
+    copy_bytes(g_out_buf + g_out_pos, p, n);
+    g_out_pos += n;
+  } else {
+    g_out_overflow = 1;
+  }
 }
 
 static inline void out_str(const char *s) {
-  while (*s) g_out_buf[g_out_pos++] = (uint8_t)(*s++);
+  while (*s) out_byte((uint8_t)(*s++));
 }
 
 static inline void out_u32(uint32_t v) {
   uint8_t tmp[12];
   int n = 0;
-  if (v == 0) {
-    g_out_buf[g_out_pos++] = '0';
-    return;
-  }
+  if (v == 0) { out_byte('0'); return; }
   while (v > 0) {
     tmp[n++] = (uint8_t)('0' + (v % 10u));
     v /= 10u;
   }
-  while (n > 0) g_out_buf[g_out_pos++] = tmp[--n];
+  while (n > 0) out_byte(tmp[--n]);
 }
 
-// Fused SIMD128 JSON string scanner + L1-hot line hashing
+// Fused SIMD128 JSON string scanner + O(1) line hashing
+// Returns offset of closing '"' on success, -1 on fallback (\u, \/, overflow), -2 on need more bytes
 static int32_t scan_json_lines(const uint8_t *buf, uint32_t buf_len, uint32_t pos,
                                LineSpan *lines, uint64_t *hashes,
                                uint32_t max_lines, uint32_t *out_count) {
@@ -167,7 +175,7 @@ static int32_t scan_json_lines(const uint8_t *buf, uint32_t buf_len, uint32_t po
       if (c == '\\' || c == '"') goto special;
       pos++;
     }
-    return -1;
+    return -2; // need more bytes
 
   special:
     if (buf[pos] == '"') {
@@ -176,13 +184,13 @@ static int32_t scan_json_lines(const uint8_t *buf, uint32_t buf_len, uint32_t po
         uint32_t l = pos - line_start;
         lines[count].off = line_start;
         lines[count].len = l | BARE_FLAG;
-        hashes[count] = hash_bytes(buf + line_start, l);
+        hashes[count] = hash_o1(buf + line_start, l);
         count++;
       }
       *out_count = count;
       return (int32_t)pos;
     }
-    if (pos + 1 >= buf_len) return -1;
+    if (pos + 1 >= buf_len) return -2;
     uint8_t esc = buf[pos + 1];
     if (esc == 'n') {
       pos += 2;
@@ -190,7 +198,7 @@ static int32_t scan_json_lines(const uint8_t *buf, uint32_t buf_len, uint32_t po
       uint32_t l = pos - line_start;
       lines[count].off = line_start;
       lines[count].len = l;
-      hashes[count] = hash_bytes(buf + line_start, l);
+      hashes[count] = hash_o1(buf + line_start, l);
       count++;
       line_start = pos;
     } else if (esc == 'u' || esc == '/') {
@@ -199,7 +207,7 @@ static int32_t scan_json_lines(const uint8_t *buf, uint32_t buf_len, uint32_t po
       pos += 2;
     }
   }
-  return -1;
+  return -2;
 }
 
 static uint32_t scan_raw_lines(const uint8_t *buf, uint32_t start, uint32_t len,
@@ -223,7 +231,7 @@ static uint32_t scan_raw_lines(const uint8_t *buf, uint32_t start, uint32_t len,
       uint32_t l = nl_end - line_start;
       lines[count].off = line_start;
       lines[count].len = l;
-      hashes[count] = hash_bytes(buf + line_start, l);
+      hashes[count] = hash_o1(buf + line_start, l);
       count++;
       line_start = nl_end;
       mask &= mask - 1;
@@ -236,7 +244,7 @@ static uint32_t scan_raw_lines(const uint8_t *buf, uint32_t start, uint32_t len,
       uint32_t l = pos - line_start;
       lines[count].off = line_start;
       lines[count].len = l;
-      hashes[count] = hash_bytes(buf + line_start, l);
+      hashes[count] = hash_o1(buf + line_start, l);
       count++;
       line_start = pos;
     } else {
@@ -247,7 +255,7 @@ static uint32_t scan_raw_lines(const uint8_t *buf, uint32_t start, uint32_t len,
     uint32_t l = end - line_start;
     lines[count].off = line_start;
     lines[count].len = l | BARE_FLAG;
-    hashes[count] = hash_bytes(buf + line_start, l);
+    hashes[count] = hash_o1(buf + line_start, l);
     count++;
   }
   return count;
@@ -272,21 +280,12 @@ static inline void emit_run(MyersCtx *ctx, uint8_t kind, int32_t count) {
 static int myers_gap(MyersCtx *ctx, const uint32_t *a, int32_t oldLen,
                      const uint32_t *b, int32_t newLen,
                      uint32_t scratch_cursor) {
-  if (oldLen == 0) {
-    emit_run(ctx, OP_INSERT, newLen);
-    return 1;
-  }
-  if (newLen == 0) {
-    emit_run(ctx, OP_DELETE, oldLen);
-    return 1;
-  }
+  if (oldLen == 0) { emit_run(ctx, OP_INSERT, newLen); return 1; }
+  if (newLen == 0) { emit_run(ctx, OP_DELETE, oldLen); return 1; }
 
   int32_t c0 = 0;
   while (c0 < oldLen && c0 < newLen && a[c0] == b[c0]) c0++;
-  if (c0 >= oldLen && c0 >= newLen) {
-    emit_run(ctx, OP_KEEP, c0);
-    return 1;
-  }
+  if (c0 >= oldLen && c0 >= newLen) { emit_run(ctx, OP_KEEP, c0); return 1; }
 
   int32_t maxEdit = oldLen + newLen;
   uint32_t v_need = (uint32_t)(2 * maxEdit + 3);
@@ -333,13 +332,8 @@ static int myers_gap(MyersCtx *ctx, const uint32_t *a, int32_t oldLen,
 
       int32_t oldPos;
       uint32_t isDel;
-      if (byDel >= byIns) {
-        oldPos = byDel;
-        isDel = 1;
-      } else {
-        oldPos = byIns;
-        isDel = 0;
-      }
+      if (byDel >= byIns) { oldPos = byDel; isDel = 1; }
+      else { oldPos = byIns; isDel = 0; }
       int32_t newPos = oldPos - k;
       int32_t common = 0;
       while (newPos + 1 < newLen && oldPos + 1 < oldLen && a[oldPos + 1] == b[newPos + 1]) {
@@ -377,11 +371,7 @@ backtrack:
       int32_t val = trace[slot];
       int32_t common = val >> 1;
       int32_t isDel = val & 1;
-      if (common > 0) {
-        rev[rlen].kind = OP_KEEP;
-        rev[rlen].count = common;
-        rlen++;
-      }
+      if (common > 0) { rev[rlen].kind = OP_KEEP; rev[rlen].count = common; rlen++; }
       rev[rlen].kind = isDel ? OP_DELETE : OP_INSERT;
       rev[rlen].count = 1;
       rlen++;
@@ -389,14 +379,8 @@ backtrack:
       d--;
     }
     int32_t c_zero = trace[0] >> 1;
-    if (c_zero > 0) {
-      rev[rlen].kind = OP_KEEP;
-      rev[rlen].count = c_zero;
-      rlen++;
-    }
-    for (int32_t i = (int32_t)rlen - 1; i >= 0; i--) {
-      emit_run(ctx, rev[i].kind, rev[i].count);
-    }
+    if (c_zero > 0) { rev[rlen].kind = OP_KEEP; rev[rlen].count = c_zero; rlen++; }
+    for (int32_t i = (int32_t)rlen - 1; i >= 0; i--) emit_run(ctx, rev[i].kind, rev[i].count);
   }
   return 1;
 }
@@ -406,7 +390,6 @@ static void diff_one_case(const uint8_t *buf,
                           const LineSpan *b, const uint64_t *hashB, uint32_t m,
                           int json_mode,
                           uint32_t scratch_start) {
-  // 1. Common prefix & suffix (using precomputed hashes first!)
   uint32_t prefix = 0;
   while (prefix < n && prefix < m) {
     if (hashA[prefix] != hashB[prefix] || a[prefix].len != b[prefix].len) break;
@@ -426,17 +409,13 @@ static void diff_one_case(const uint8_t *buf,
   uint32_t m_mid = m - prefix - suffix;
 
   if (n_mid == 0 && m_mid == 0) {
-    out_str("makefun-diff/1 old=");
-    out_u32(n);
-    out_str(" new=");
-    out_u32(m);
+    out_str("makefun-diff/1 old="); out_u32(n);
+    out_str(" new="); out_u32(m);
     out_str(" hunks=0 deleted=0 inserted=0");
     if (json_mode) { out_byte('\\'); out_byte('n'); } else { out_byte('\n'); }
     return;
   }
 
-  // Compact L2-resident hash table: ONLY stores A_mid lines!
-  // 4 bytes per slot -> 65536 slots = 256 KB!
   uint32_t cur = align8(scratch_start);
   uint32_t ht_size = 1024u;
   while (ht_size < n_mid * 2u) ht_size <<= 1;
@@ -453,7 +432,7 @@ static void diff_one_case(const uint8_t *buf,
   uint32_t max_ids = n_mid + 2u;
   uint64_t *rep_hash = (uint64_t *)(uintptr_t)cur;
   cur = align8(cur + max_ids * sizeof(uint64_t));
-  uint32_t *rep_idx = (uint32_t *)(uintptr_t)cur; // index in `a` (prefix + i)
+  uint32_t *rep_idx = (uint32_t *)(uintptr_t)cur;
   cur = align8(cur + max_ids * sizeof(uint32_t));
   uint32_t *cntA = (uint32_t *)(uintptr_t)cur;
   cur = align8(cur + max_ids * sizeof(uint32_t));
@@ -466,14 +445,10 @@ static void diff_one_case(const uint8_t *buf,
   EditRun *runs = (EditRun *)(uintptr_t)cur;
   cur = align8(cur + runs_cap * sizeof(EditRun));
 
-  ensure_mem(cur + 1024u * 1024u);
-
-  // Zero hash table using bulk memory.fill
+  ensure_mem(cur + 512u * 1024u);
   __builtin_memset(ht, 0, ht_size * sizeof(uint32_t));
 
   uint32_t next_id = 1;
-
-  // Intern A_mid into ht
   for (uint32_t i = 0; i < n_mid; i++) {
     uint32_t ai = prefix + i;
     uint64_t h = hashA[ai];
@@ -504,7 +479,6 @@ static void diff_one_case(const uint8_t *buf,
     }
   }
 
-  // Probe B_mid in ht (READ-ONLY! Lines not in A get id = 0x80000000u)
   for (uint32_t j = 0; j < m_mid; j++) {
     uint32_t bj = prefix + j;
     uint64_t h = hashB[bj];
@@ -514,7 +488,7 @@ static void diff_one_case(const uint8_t *buf,
     while (1) {
       uint32_t id = ht[slot];
       if (id == 0) {
-        idB[j] = 0x80000000u; // never equals any idA[i] (which is in 1..n_mid)
+        idB[j] = 0x80000000u;
         break;
       }
       if (rep_hash[id] == h) {
@@ -533,10 +507,8 @@ static void diff_one_case(const uint8_t *buf,
   MyersCtx ctx;
   ctx.runs = runs;
   ctx.runs_len = 0;
-
   if (prefix > 0) emit_run(&ctx, OP_KEEP, (int32_t)prefix);
 
-  // 2. Collect unique matches and compute LIS
   uint32_t max_u = (n_mid < m_mid ? n_mid : m_mid) + 1u;
   uint32_t *u_i = (uint32_t *)(uintptr_t)cur;
   cur = align8(cur + max_u * sizeof(uint32_t));
@@ -553,7 +525,7 @@ static void diff_one_case(const uint8_t *buf,
   uint32_t *lis_j = (uint32_t *)(uintptr_t)cur;
   cur = align8(cur + max_u * sizeof(uint32_t));
 
-  ensure_mem(cur + 1024u * 1024u);
+  ensure_mem(cur + 512u * 1024u);
 
   uint32_t u_cnt = 0;
   for (uint32_t i = 0; i < n_mid; i++) {
@@ -596,7 +568,6 @@ static void diff_one_case(const uint8_t *buf,
     }
   }
 
-  // 3. Group LIS into safe anchor snakes (>= 3 unique matches)
   const uint32_t MIN_UNIQUE_ANCHOR = 3;
   uint32_t prev_x = 0, prev_y = 0;
   uint32_t idx = 0;
@@ -616,10 +587,7 @@ static void diff_one_case(const uint8_t *buf,
       if ((int32_t)ni - (int32_t)nj != diag) break;
       int all_eq = 1;
       for (uint32_t k = last_i + 1; k < ni; k++) {
-        if (idA[k] != idB[(uint32_t)((int32_t)k - diag)]) {
-          all_eq = 0;
-          break;
-        }
+        if (idA[k] != idB[(uint32_t)((int32_t)k - diag)]) { all_eq = 0; break; }
       }
       if (!all_eq) break;
       last_i = ni;
@@ -638,10 +606,8 @@ static void diff_one_case(const uint8_t *buf,
 
   myers_gap(&ctx, idA + prev_x, (int32_t)(n_mid - prev_x),
             idB + prev_y, (int32_t)(m_mid - prev_y), cur);
-
   if (suffix > 0) emit_run(&ctx, OP_KEEP, (int32_t)suffix);
 
-  // 4. Build change runs (reuse u_i memory!)
   uint32_t ch_base = (uint32_t)(uintptr_t)u_i;
   ChangeRun *changes = (ChangeRun *)(uintptr_t)ch_base;
   uint32_t changes_len = 0;
@@ -650,11 +616,7 @@ static void diff_one_case(const uint8_t *buf,
   for (uint32_t r = 0; r < ctx.runs_len; r++) {
     uint8_t kind = ctx.runs[r].kind;
     int32_t cnt = ctx.runs[r].count;
-    if (kind == OP_KEEP) {
-      o += cnt;
-      p += cnt;
-      continue;
-    }
+    if (kind == OP_KEEP) { o += cnt; p += cnt; continue; }
     if (changes_len == 0 ||
         changes[changes_len - 1].o + changes[changes_len - 1].dels != o ||
         changes[changes_len - 1].p + changes[changes_len - 1].ins != p) {
@@ -665,15 +627,8 @@ static void diff_one_case(const uint8_t *buf,
       changes_len++;
     }
     ChangeRun *c = &changes[changes_len - 1];
-    if (kind == OP_DELETE) {
-      c->dels += cnt;
-      o += cnt;
-      deleted += cnt;
-    } else {
-      c->ins += cnt;
-      p += cnt;
-      inserted += cnt;
-    }
+    if (kind == OP_DELETE) { c->dels += cnt; o += cnt; deleted += cnt; }
+    else { c->ins += cnt; p += cnt; inserted += cnt; }
   }
 
   uint32_t h_cur = align8(ch_base + (changes_len + 1u) * sizeof(ChangeRun));
@@ -695,16 +650,11 @@ static void diff_one_case(const uint8_t *buf,
     hunks_len++;
   }
 
-  out_str("makefun-diff/1 old=");
-  out_u32(n);
-  out_str(" new=");
-  out_u32(m);
-  out_str(" hunks=");
-  out_u32(hunks_len);
-  out_str(" deleted=");
-  out_u32((uint32_t)deleted);
-  out_str(" inserted=");
-  out_u32((uint32_t)inserted);
+  out_str("makefun-diff/1 old="); out_u32(n);
+  out_str(" new="); out_u32(m);
+  out_str(" hunks="); out_u32(hunks_len);
+  out_str(" deleted="); out_u32((uint32_t)deleted);
+  out_str(" inserted="); out_u32((uint32_t)inserted);
   if (json_mode) { out_byte('\\'); out_byte('n'); } else { out_byte('\n'); }
 
   for (uint32_t hi = 0; hi < hunks_len; hi++) {
@@ -717,14 +667,10 @@ static void diff_one_case(const uint8_t *buf,
     int32_t oldEnd = last->o + last->dels + after;
     int32_t newEnd = last->p + last->ins + after;
 
-    out_str("@ ");
-    out_u32((uint32_t)(oldStart + 1));
-    out_byte(' ');
-    out_u32((uint32_t)(oldEnd - oldStart));
-    out_byte(' ');
-    out_u32((uint32_t)(newStart + 1));
-    out_byte(' ');
-    out_u32((uint32_t)(newEnd - newStart));
+    out_str("@ "); out_u32((uint32_t)(oldStart + 1));
+    out_byte(' '); out_u32((uint32_t)(oldEnd - oldStart));
+    out_byte(' '); out_u32((uint32_t)(newStart + 1));
+    out_byte(' '); out_u32((uint32_t)(newEnd - newStart));
     if (json_mode) { out_byte('\\'); out_byte('n'); } else { out_byte('\n'); }
 
     int32_t at = oldStart;
@@ -734,25 +680,19 @@ static void diff_one_case(const uint8_t *buf,
         uint32_t l = a[at].len;
         out_byte('=');
         out_bytes(buf + a[at].off, l & LEN_MASK);
-        if (l & BARE_FLAG) {
-          if (json_mode) out_str("\\n%\\n"); else out_str("\n%\n");
-        }
+        if (l & BARE_FLAG) { if (json_mode) out_str("\\n%\\n"); else out_str("\n%\n"); }
       }
       for (int32_t di = 0; di < c->dels; di++) {
         uint32_t l = a[c->o + di].len;
         out_byte('-');
         out_bytes(buf + a[c->o + di].off, l & LEN_MASK);
-        if (l & BARE_FLAG) {
-          if (json_mode) out_str("\\n%\\n"); else out_str("\n%\n");
-        }
+        if (l & BARE_FLAG) { if (json_mode) out_str("\\n%\\n"); else out_str("\n%\n"); }
       }
       for (int32_t ii = 0; ii < c->ins; ii++) {
         uint32_t l = b[c->p + ii].len;
         out_byte('+');
         out_bytes(buf + b[c->p + ii].off, l & LEN_MASK);
-        if (l & BARE_FLAG) {
-          if (json_mode) out_str("\\n%\\n"); else out_str("\n%\n");
-        }
+        if (l & BARE_FLAG) { if (json_mode) out_str("\\n%\\n"); else out_str("\n%\n"); }
       }
       at = c->o + c->dels;
     }
@@ -760,9 +700,7 @@ static void diff_one_case(const uint8_t *buf,
       uint32_t l = a[at].len;
       out_byte('=');
       out_bytes(buf + a[at].off, l & LEN_MASK);
-      if (l & BARE_FLAG) {
-        if (json_mode) out_str("\\n%\\n"); else out_str("\n%\n");
-      }
+      if (l & BARE_FLAG) { if (json_mode) out_str("\\n%\\n"); else out_str("\n%\n"); }
     }
   }
 }
@@ -777,19 +715,22 @@ static inline uint32_t skip_ws(const uint8_t *buf, uint32_t len, uint32_t pos) {
 }
 
 static int32_t skip_json_string(const uint8_t *buf, uint32_t len, uint32_t pos) {
-  if (pos >= len || buf[pos] != '"') return -1;
+  if (pos >= len) return -2;
+  if (buf[pos] != '"') return -1;
   pos++;
   while (pos < len) {
     uint8_t c = buf[pos];
     if (c == '"') return (int32_t)(pos + 1);
-    if (c == '\\') pos += 2;
-    else pos++;
+    if (c == '\\') {
+      if (pos + 1 >= len) return -2;
+      pos += 2;
+    } else pos++;
   }
-  return -1;
+  return -2;
 }
 
 static int32_t match_key(const uint8_t *buf, uint32_t len, uint32_t pos, const char *key, uint32_t klen) {
-  if (pos + klen + 2 > len) return -1;
+  if (pos + klen + 2 > len) return -2;
   if (buf[pos] != '"' || buf[pos + klen + 1] != '"') return -1;
   for (uint32_t i = 0; i < klen; i++) {
     if (buf[pos + 1 + i] != (uint8_t)key[i]) return -1;
@@ -797,13 +738,22 @@ static int32_t match_key(const uint8_t *buf, uint32_t len, uint32_t pos, const c
   return (int32_t)(pos + klen + 2);
 }
 
-__attribute__((export_name("process_cases_json")))
-int32_t process_cases_json(uint32_t in_len) {
+// Streaming one-case-at-a-time processor!
+// `is_first`: 1 for first call (expects '['), 0 for subsequent calls.
+// Returns:
+//   1 = processed 1 case (more cases follow; output in [g_out_ptr, g_out_ptr+g_out_len), consumed g_consumed bytes)
+//   2 = processed final case and reached ']' (output includes closing ']')
+//   3 = empty array '[]'
+//  -2 = need more input bytes (buffer didn't hold full case yet)
+//   0 = fallback to JS JSON.parse
+__attribute__((export_name("stream_next_case")))
+int32_t stream_next_case(uint32_t avail_len, int32_t is_first) {
   const uint8_t *buf = (const uint8_t *)(uintptr_t)g_in_ptr;
   g_out_buf = (uint8_t *)(uintptr_t)g_out_ptr;
   g_out_pos = 0;
+  g_out_overflow = 0;
 
-  uint32_t max_lines = 65536u;
+  uint32_t max_lines = 49152u;
   uint32_t cur = align8(g_scratch_base);
   LineSpan *linesA = (LineSpan *)(uintptr_t)cur;
   cur = align8(cur + max_lines * sizeof(LineSpan));
@@ -814,109 +764,130 @@ int32_t process_cases_json(uint32_t in_len) {
   uint64_t *hashB = (uint64_t *)(uintptr_t)cur;
   cur = align8(cur + max_lines * sizeof(uint64_t));
   uint32_t diff_scratch = cur;
-  ensure_mem(diff_scratch + 2u * 1024u * 1024u);
+  ensure_mem(diff_scratch + 1024u * 1024u);
 
-  uint32_t pos = skip_ws(buf, in_len, 0);
-  if (pos >= in_len || buf[pos] != '[') return 0;
-  pos = skip_ws(buf, in_len, pos + 1);
-
-  out_byte('[');
-  int case_idx = 0;
-
-  if (pos < in_len && buf[pos] == ']') {
-    out_byte(']');
-    g_out_len = g_out_pos;
-    return 1;
+  uint32_t pos = skip_ws(buf, avail_len, 0);
+  if (is_first) {
+    if (pos >= avail_len) return -2;
+    if (buf[pos] != '[') return 0;
+    pos = skip_ws(buf, avail_len, pos + 1);
+    if (pos >= avail_len) return -2;
+    if (buf[pos] == ']') {
+      out_byte('['); out_byte(']');
+      g_out_len = g_out_pos;
+      g_consumed = pos + 1;
+      return 3;
+    }
+    out_byte('[');
+  } else {
+    out_byte(',');
   }
 
-  while (pos < in_len) {
-    pos = skip_ws(buf, in_len, pos);
-    if (pos >= in_len || buf[pos] != '{') return 0;
-    pos = skip_ws(buf, in_len, pos + 1);
+  if (pos >= avail_len) return -2;
+  if (buf[pos] != '{') return 0;
+  pos = skip_ws(buf, avail_len, pos + 1);
 
-    int got_input = 0, got_old = 0, got_new = 0;
-    uint32_t nA = 0, nB = 0;
+  int got_input = 0, got_old = 0, got_new = 0;
+  uint32_t nA = 0, nB = 0;
 
-    while (pos < in_len) {
-      pos = skip_ws(buf, in_len, pos);
-      if (pos >= in_len) return 0;
-      if (buf[pos] == '}') { pos++; break; }
+  while (1) {
+    pos = skip_ws(buf, avail_len, pos);
+    if (pos >= avail_len) return -2;
+    if (buf[pos] == '}') { pos++; break; }
 
-      int32_t k_end;
-      if ((k_end = match_key(buf, in_len, pos, "id", 2)) > 0) {
-        pos = skip_ws(buf, in_len, (uint32_t)k_end);
-        if (pos >= in_len || buf[pos] != ':') return 0;
-        pos = skip_ws(buf, in_len, pos + 1);
-        int32_t s_end = skip_json_string(buf, in_len, pos);
-        if (s_end < 0) return 0;
-        pos = (uint32_t)s_end;
-      } else if ((k_end = match_key(buf, in_len, pos, "input", 5)) > 0) {
-        pos = skip_ws(buf, in_len, (uint32_t)k_end);
-        if (pos >= in_len || buf[pos] != ':') return 0;
-        pos = skip_ws(buf, in_len, pos + 1);
-        if (pos >= in_len || buf[pos] != '{') return 0;
-        pos = skip_ws(buf, in_len, pos + 1);
+    int32_t k_end;
+    if ((k_end = match_key(buf, avail_len, pos, "id", 2)) > 0) {
+      pos = skip_ws(buf, avail_len, (uint32_t)k_end);
+      if (pos >= avail_len) return -2;
+      if (buf[pos] != ':') return 0;
+      pos = skip_ws(buf, avail_len, pos + 1);
+      int32_t s_end = skip_json_string(buf, avail_len, pos);
+      if (s_end < 0) return s_end == -2 ? -2 : 0;
+      pos = (uint32_t)s_end;
+    } else if (k_end == -2) {
+      return -2;
+    } else if ((k_end = match_key(buf, avail_len, pos, "input", 5)) > 0) {
+      pos = skip_ws(buf, avail_len, (uint32_t)k_end);
+      if (pos >= avail_len) return -2;
+      if (buf[pos] != ':') return 0;
+      pos = skip_ws(buf, avail_len, pos + 1);
+      if (pos >= avail_len) return -2;
+      if (buf[pos] != '{') return 0;
+      pos = skip_ws(buf, avail_len, pos + 1);
 
-        while (pos < in_len) {
-          pos = skip_ws(buf, in_len, pos);
-          if (pos >= in_len) return 0;
-          if (buf[pos] == '}') { pos++; break; }
-          int32_t ik_end;
-          if ((ik_end = match_key(buf, in_len, pos, "old", 3)) > 0) {
-            pos = skip_ws(buf, in_len, (uint32_t)ik_end);
-            if (pos >= in_len || buf[pos] != ':') return 0;
-            pos = skip_ws(buf, in_len, pos + 1);
-            if (pos >= in_len || buf[pos] != '"') return 0;
-            int32_t str_end = scan_json_lines(buf, in_len, pos + 1, linesA, hashA, max_lines, &nA);
-            if (str_end < 0) return 0;
-            pos = (uint32_t)(str_end + 1);
-            got_old = 1;
-          } else if ((ik_end = match_key(buf, in_len, pos, "new", 3)) > 0) {
-            pos = skip_ws(buf, in_len, (uint32_t)ik_end);
-            if (pos >= in_len || buf[pos] != ':') return 0;
-            pos = skip_ws(buf, in_len, pos + 1);
-            if (pos >= in_len || buf[pos] != '"') return 0;
-            int32_t str_end = scan_json_lines(buf, in_len, pos + 1, linesB, hashB, max_lines, &nB);
-            if (str_end < 0) return 0;
-            pos = (uint32_t)(str_end + 1);
-            got_new = 1;
-          } else {
-            return 0;
-          }
-          pos = skip_ws(buf, in_len, pos);
-          if (pos < in_len && buf[pos] == ',') pos++;
+      while (1) {
+        pos = skip_ws(buf, avail_len, pos);
+        if (pos >= avail_len) return -2;
+        if (buf[pos] == '}') { pos++; break; }
+
+        int32_t ik_end;
+        if ((ik_end = match_key(buf, avail_len, pos, "old", 3)) > 0) {
+          pos = skip_ws(buf, avail_len, (uint32_t)ik_end);
+          if (pos >= avail_len) return -2;
+          if (buf[pos] != ':') return 0;
+          pos = skip_ws(buf, avail_len, pos + 1);
+          if (pos >= avail_len) return -2;
+          if (buf[pos] != '"') return 0;
+          int32_t str_end = scan_json_lines(buf, avail_len, pos + 1, linesA, hashA, max_lines, &nA);
+          if (str_end < 0) return str_end == -2 ? -2 : 0;
+          pos = (uint32_t)(str_end + 1);
+          got_old = 1;
+        } else if (ik_end == -2) {
+          return -2;
+        } else if ((ik_end = match_key(buf, avail_len, pos, "new", 3)) > 0) {
+          pos = skip_ws(buf, avail_len, (uint32_t)ik_end);
+          if (pos >= avail_len) return -2;
+          if (buf[pos] != ':') return 0;
+          pos = skip_ws(buf, avail_len, pos + 1);
+          if (pos >= avail_len) return -2;
+          if (buf[pos] != '"') return 0;
+          int32_t str_end = scan_json_lines(buf, avail_len, pos + 1, linesB, hashB, max_lines, &nB);
+          if (str_end < 0) return str_end == -2 ? -2 : 0;
+          pos = (uint32_t)(str_end + 1);
+          got_new = 1;
+        } else if (ik_end == -2) {
+          return -2;
+        } else {
+          return 0;
         }
-        got_input = 1;
-      } else {
-        return 0;
+        pos = skip_ws(buf, avail_len, pos);
+        if (pos >= avail_len) return -2;
+        if (buf[pos] == ',') pos++;
       }
-      pos = skip_ws(buf, in_len, pos);
-      if (pos < in_len && buf[pos] == ',') pos++;
+      got_input = 1;
+    } else if (k_end == -2) {
+      return -2;
+    } else {
+      return 0;
     }
+    pos = skip_ws(buf, avail_len, pos);
+    if (pos >= avail_len) return -2;
+    if (buf[pos] == ',') pos++;
+  }
 
-    if (!got_input || !got_old || !got_new) return 0;
+  if (!got_input || !got_old || !got_new) return 0;
 
-    if (case_idx > 0) out_byte(',');
-    out_byte('"');
-    diff_one_case(buf, linesA, hashA, nA, linesB, hashB, nB, 1, diff_scratch);
-    out_byte('"');
-    case_idx++;
-
-    pos = skip_ws(buf, in_len, pos);
-    if (pos < in_len && buf[pos] == ',') {
-      pos++;
-      continue;
-    }
-    if (pos < in_len && buf[pos] == ']') {
-      pos = skip_ws(buf, in_len, pos + 1);
-      if (pos != in_len) return 0;
-      out_byte(']');
-      g_out_len = g_out_pos;
-      return 1;
-    }
+  pos = skip_ws(buf, avail_len, pos);
+  if (pos >= avail_len) return -2;
+  int done = 0;
+  if (buf[pos] == ',') {
+    pos++;
+  } else if (buf[pos] == ']') {
+    pos++;
+    done = 1;
+  } else {
     return 0;
   }
-  return 0;
+
+  out_byte('"');
+  diff_one_case(buf, linesA, hashA, nA, linesB, hashB, nB, 1, diff_scratch);
+  out_byte('"');
+  if (done) out_byte(']');
+
+  if (g_out_overflow) return 0;
+  g_out_len = g_out_pos;
+  g_consumed = pos;
+  return done ? 2 : 1;
 }
 
 __attribute__((export_name("diff_single_utf8")))
@@ -924,6 +895,7 @@ int32_t diff_single_utf8(uint32_t old_len, uint32_t new_len) {
   const uint8_t *buf = (const uint8_t *)(uintptr_t)g_in_ptr;
   g_out_buf = (uint8_t *)(uintptr_t)g_out_ptr;
   g_out_pos = 0;
+  g_out_overflow = 0;
 
   uint32_t max_lines = 262144u;
   uint32_t cur = align8(g_scratch_base);
@@ -941,6 +913,7 @@ int32_t diff_single_utf8(uint32_t old_len, uint32_t new_len) {
   uint32_t nA = scan_raw_lines(buf, 0, old_len, linesA, hashA);
   uint32_t nB = scan_raw_lines(buf, old_len, new_len, linesB, hashB);
   diff_one_case(buf, linesA, hashA, nA, linesB, hashB, nB, 0, diff_scratch);
+  if (g_out_overflow) return 0;
   g_out_len = g_out_pos;
   return 1;
 }
