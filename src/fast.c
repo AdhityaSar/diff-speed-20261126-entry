@@ -16,7 +16,8 @@ static inline void ensure_mem(uint32_t needed) {
   }
 }
 
-static inline void copy_bytes(uint8_t *dst, const uint8_t *src, uint32_t n) {
+__attribute__((noinline))
+static void copy_bytes(uint8_t *dst, const uint8_t *src, uint32_t n) {
   uint32_t i = 0;
   for (; i + 16 <= n; i += 16) wasm_v128_store(dst + i, wasm_v128_load(src + i));
   for (; i + 8 <= n; i += 8) *(uint64_t *)(dst + i) = *(const uint64_t *)(src + i);
@@ -80,7 +81,7 @@ uint32_t alloc_io(uint32_t in_size, uint32_t out_cap) {
   g_out_ptr = g_in_ptr + g_in_cap;
   g_out_cap = align8(out_cap + 128u);
   g_scratch_base = g_out_ptr + g_out_cap;
-  ensure_mem(g_scratch_base + 512u * 1024u);
+  ensure_mem(g_scratch_base + 256u * 1024u);
   return g_in_ptr;
 }
 
@@ -102,13 +103,19 @@ static inline void out_bytes(const uint8_t *p, uint32_t n) {
   else g_out_overflow = 1;
 }
 
-static inline void out_str(const char *s) { while (*s) out_byte((uint8_t)(*s++)); }
+__attribute__((noinline))
+static uint8_t *fmt_str(uint8_t *dst, const char *s) {
+  while (*s) *dst++ = (uint8_t)(*s++);
+  return dst;
+}
 
-static inline void out_u32(uint32_t v) {
+__attribute__((noinline))
+static uint8_t *fmt_u32(uint8_t *dst, uint32_t v) {
   uint8_t tmp[12]; int n = 0;
-  if (v == 0) { out_byte('0'); return; }
+  if (v == 0) { *dst++ = '0'; return dst; }
   while (v > 0) { tmp[n++] = (uint8_t)('0' + (v % 10u)); v /= 10u; }
-  while (n > 0) out_byte(tmp[--n]);
+  while (n > 0) *dst++ = tmp[--n];
+  return dst;
 }
 
 typedef struct { EditRun *runs; uint32_t runs_len; } MyersCtx;
@@ -212,6 +219,7 @@ static int32_t find_json_str_end(const uint8_t *buf, uint32_t len, uint32_t pos)
   return -2;
 }
 
+__attribute__((noinline))
 static int32_t scan_k_json_lines(const uint8_t *buf, uint32_t pos, uint32_t end,
                                  LineSpan *lines, uint64_t *hashes,
                                  uint32_t max_n, uint32_t *next_pos) {
@@ -248,37 +256,8 @@ static int32_t scan_k_json_lines(const uint8_t *buf, uint32_t pos, uint32_t end,
   return (int32_t)count;
 }
 
-// Count JSON `\n` inside a single 16-byte register already loaded as `v` at `buf + pos`.
-// `carry_bs` is 1 if previous 16-byte block ended on an unconsumed `\`.
-static inline int32_t count_nl_16(const uint8_t *buf, uint32_t pos, v128_t v, v128_t v_bs, int *carry_bs) {
+static int32_t count_nl_scalar(const uint8_t *buf, uint32_t pos, uint32_t end) {
   int32_t nl = 0;
-  int32_t mask = wasm_i8x16_bitmask(wasm_i8x16_eq(v, v_bs));
-  if (*carry_bs) {
-    uint8_t c = buf[pos];
-    if (c == 'n') nl++;
-    else if (c == 'u' || c == '/') return -1;
-    else if (c == '\\') mask &= ~1;
-    *carry_bs = 0;
-  }
-  while (mask != 0) {
-    uint32_t tz = (uint32_t)__builtin_ctz((uint32_t)mask);
-    if (tz == 15) { *carry_bs = 1; break; }
-    uint8_t c = buf[pos + tz + 1];
-    if (c == 'n') nl++;
-    else if (c == 'u' || c == '/') return -1;
-    else if (c == '\\') mask &= ~(1 << (tz + 1));
-    mask &= mask - 1;
-  }
-  return nl;
-}
-
-static int32_t count_nl_tail(const uint8_t *buf, uint32_t pos, uint32_t end, int carry_bs) {
-  int32_t nl = 0;
-  if (carry_bs && pos < end) {
-    uint8_t c = buf[pos++];
-    if (c == 'n') nl++;
-    else if (c == 'u' || c == '/') return -1;
-  }
   while (pos < end) {
     if (buf[pos] == '\\') {
       if (pos + 1 >= end) return -1;
@@ -329,20 +308,26 @@ static inline void hb_push(HunkBuf *hb, uint8_t op, LineSpan sp) {
   else hb->overflow = 1;
 }
 
+__attribute__((noinline))
 static void hb_flush(HunkBuf *hb) {
   if (!hb->active) return;
   hb->hunks_count++;
-  out_str("@ "); out_u32((uint32_t)(hb->hunk_old_start + 1));
-  out_byte(' '); out_u32((uint32_t)(hb->hunk_old_end - hb->hunk_old_start));
-  out_byte(' '); out_u32((uint32_t)(hb->hunk_new_start + 1));
-  out_byte(' '); out_u32((uint32_t)(hb->hunk_new_end - hb->hunk_new_start));
-  out_byte('\\'); out_byte('n');
+  uint8_t hdr[64];
+  uint8_t *p = hdr;
+  *p++ = '@'; *p++ = ' ';
+  p = fmt_u32(p, (uint32_t)(hb->hunk_old_start + 1)); *p++ = ' ';
+  p = fmt_u32(p, (uint32_t)(hb->hunk_old_end - hb->hunk_old_start)); *p++ = ' ';
+  p = fmt_u32(p, (uint32_t)(hb->hunk_new_start + 1)); *p++ = ' ';
+  p = fmt_u32(p, (uint32_t)(hb->hunk_new_end - hb->hunk_new_start));
+  *p++ = '\\'; *p++ = 'n';
+  out_bytes(hdr, (uint32_t)(p - hdr));
+
   const uint8_t *buf = hb->buf;
   for (uint32_t i = 0; i < hb->len; i++) {
     uint32_t l = hb->spans[i].len;
     out_byte(hb->ops[i]);
     out_bytes(buf + hb->spans[i].off, l & LEN_MASK);
-    if (l & BARE_FLAG) out_str("\\n%\\n");
+    if (l & BARE_FLAG) out_bytes((const uint8_t *)"\\n%\\n", 5);
   }
   hb->active = 0; hb->len = 0;
 }
@@ -378,59 +363,69 @@ static int diff_lockstep_json(const uint8_t *buf,
   int32_t lineA = 0, lineB = 0, kept_since_change = 1000000;
   LineSpan trailing_buf[6];
   uint32_t trailing_cnt = 0;
+
   const v128_t v_bs = wasm_i8x16_splat('\\');
+  const v128_t v_n  = wasm_i8x16_splat('n');
+  const v128_t v_u  = wasm_i8x16_splat('u');
+  const v128_t v_sl = wasm_i8x16_splat('/');
 
   while (pA < oldEnd || pB < newEnd) {
-    // 1. FUSED 64-byte SIMD lockstep + in-register `\n` counting!
+    // 1. BRANCHLESS FUSED 64-BYTE SIMD LOCKSTEP + `\n` COUNTING!
     uint32_t syncA = pA;
     uint32_t counted_to = pA;
     int32_t nl_acc = 0;
-    int carry_bs = 0;
 
-    while (pA + 64 <= oldEnd && pB + 64 <= newEnd) {
-      v128_t a0 = wasm_v128_load(buf + pA), b0 = wasm_v128_load(buf + pB);
+    while (pA + 65 <= oldEnd && pB + 65 <= newEnd) {
+      v128_t a0 = wasm_v128_load(buf + pA),      b0 = wasm_v128_load(buf + pB);
       v128_t a1 = wasm_v128_load(buf + pA + 16), b1 = wasm_v128_load(buf + pB + 16);
       v128_t a2 = wasm_v128_load(buf + pA + 32), b2 = wasm_v128_load(buf + pB + 32);
       v128_t a3 = wasm_v128_load(buf + pA + 48), b3 = wasm_v128_load(buf + pB + 48);
       v128_t e0 = wasm_i8x16_eq(a0, b0), e1 = wasm_i8x16_eq(a1, b1);
       v128_t e2 = wasm_i8x16_eq(a2, b2), e3 = wasm_i8x16_eq(a3, b3);
       if (wasm_i8x16_all_true(wasm_v128_and(wasm_v128_and(e0, e1), wasm_v128_and(e2, e3)))) {
-        int32_t c0 = count_nl_16(buf, pA, a0, v_bs, &carry_bs);
-        int32_t c1 = count_nl_16(buf, pA + 16, a1, v_bs, &carry_bs);
-        int32_t c2 = count_nl_16(buf, pA + 32, a2, v_bs, &carry_bs);
-        int32_t c3 = count_nl_16(buf, pA + 48, a3, v_bs, &carry_bs);
-        if ((c0 | c1 | c2 | c3) < 0) return 0;
-        nl_acc += c0 + c1 + c2 + c3;
+        v128_t s0 = wasm_v128_load(buf + pA + 1);
+        v128_t s1 = wasm_v128_load(buf + pA + 17);
+        v128_t s2 = wasm_v128_load(buf + pA + 33);
+        v128_t s3 = wasm_v128_load(buf + pA + 49);
+
+        v128_t bs0 = wasm_i8x16_eq(a0, v_bs), bs1 = wasm_i8x16_eq(a1, v_bs);
+        v128_t bs2 = wasm_i8x16_eq(a2, v_bs), bs3 = wasm_i8x16_eq(a3, v_bs);
+
+        // Check for rare `\\`, `\u`, `\/` in all 64 bytes at once!
+        v128_t bad0 = wasm_v128_and(bs0, wasm_v128_or(wasm_i8x16_eq(s0, v_bs), wasm_v128_or(wasm_i8x16_eq(s0, v_u), wasm_i8x16_eq(s0, v_sl))));
+        v128_t bad1 = wasm_v128_and(bs1, wasm_v128_or(wasm_i8x16_eq(s1, v_bs), wasm_v128_or(wasm_i8x16_eq(s1, v_u), wasm_i8x16_eq(s1, v_sl))));
+        v128_t bad2 = wasm_v128_and(bs2, wasm_v128_or(wasm_i8x16_eq(s2, v_bs), wasm_v128_or(wasm_i8x16_eq(s2, v_u), wasm_i8x16_eq(s2, v_sl))));
+        v128_t bad3 = wasm_v128_and(bs3, wasm_v128_or(wasm_i8x16_eq(s3, v_bs), wasm_v128_or(wasm_i8x16_eq(s3, v_u), wasm_i8x16_eq(s3, v_sl))));
+        if (__builtin_expect(wasm_v128_any_true(wasm_v128_or(wasm_v128_or(bad0, bad1), wasm_v128_or(bad2, bad3))), 0)) {
+          return 0; // rare escape -> fallback
+        }
+
+        uint32_t m0 = (uint32_t)wasm_i8x16_bitmask(wasm_v128_and(bs0, wasm_i8x16_eq(s0, v_n)));
+        uint32_t m1 = (uint32_t)wasm_i8x16_bitmask(wasm_v128_and(bs1, wasm_i8x16_eq(s1, v_n)));
+        uint32_t m2 = (uint32_t)wasm_i8x16_bitmask(wasm_v128_and(bs2, wasm_i8x16_eq(s2, v_n)));
+        uint32_t m3 = (uint32_t)wasm_i8x16_bitmask(wasm_v128_and(bs3, wasm_i8x16_eq(s3, v_n)));
+        nl_acc += __builtin_popcount(m0 | (m1 << 16)) + __builtin_popcount(m2 | (m3 << 16));
         pA += 64; pB += 64;
         counted_to = pA;
         continue;
       }
       int32_t m;
       if ((m = wasm_i8x16_bitmask(e0)) != 0xffff) { uint32_t d = (uint32_t)__builtin_ctz((uint32_t)(~m & 0xffff)); pA += d; pB += d; }
-      else if ((m = wasm_i8x16_bitmask(e1)) != 0xffff) {
-        int32_t c0 = count_nl_16(buf, pA, a0, v_bs, &carry_bs); if (c0 < 0) return 0; nl_acc += c0;
-        counted_to = pA + 16;
-        uint32_t d = 16u + (uint32_t)__builtin_ctz((uint32_t)(~m & 0xffff)); pA += d; pB += d;
-      } else if ((m = wasm_i8x16_bitmask(e2)) != 0xffff) {
-        int32_t c0 = count_nl_16(buf, pA, a0, v_bs, &carry_bs);
-        int32_t c1 = count_nl_16(buf, pA + 16, a1, v_bs, &carry_bs);
-        if ((c0 | c1) < 0) return 0; nl_acc += c0 + c1;
-        counted_to = pA + 32;
-        uint32_t d = 32u + (uint32_t)__builtin_ctz((uint32_t)(~m & 0xffff)); pA += d; pB += d;
-      } else {
-        int32_t c0 = count_nl_16(buf, pA, a0, v_bs, &carry_bs);
-        int32_t c1 = count_nl_16(buf, pA + 16, a1, v_bs, &carry_bs);
-        int32_t c2 = count_nl_16(buf, pA + 32, a2, v_bs, &carry_bs);
-        if ((c0 | c1 | c2) < 0) return 0; nl_acc += c0 + c1 + c2;
-        counted_to = pA + 48;
-        m = wasm_i8x16_bitmask(e3);
-        uint32_t d = 48u + (uint32_t)__builtin_ctz((uint32_t)(~m & 0xffff)); pA += d; pB += d;
-      }
+      else if ((m = wasm_i8x16_bitmask(e1)) != 0xffff) { uint32_t d = 16u + (uint32_t)__builtin_ctz((uint32_t)(~m & 0xffff)); pA += d; pB += d; }
+      else if ((m = wasm_i8x16_bitmask(e2)) != 0xffff) { uint32_t d = 32u + (uint32_t)__builtin_ctz((uint32_t)(~m & 0xffff)); pA += d; pB += d; }
+      else { m = wasm_i8x16_bitmask(e3); uint32_t d = 48u + (uint32_t)__builtin_ctz((uint32_t)(~m & 0xffff)); pA += d; pB += d; }
       goto mismatch;
     }
     while (pA < oldEnd && pB < newEnd && buf[pA] == buf[pB]) { pA++; pB++; }
     if (pA == oldEnd && pB == newEnd) {
-      int32_t tn = count_nl_tail(buf, counted_to, oldEnd, carry_bs);
+      // Note: if counted_to > syncA and buf[counted_to - 1] == '\\' && buf[counted_to] == 'n',
+      // that `\n` was ALREADY counted by s3's lane 15! So start scalar count at counted_to + 1 if so!
+      uint32_t sc_from = counted_to;
+      if (sc_from > syncA && buf[sc_from - 1] == '\\') {
+        if (sc_from < oldEnd && (buf[sc_from] == 'u' || buf[sc_from] == '/')) return 0;
+        sc_from++;
+      }
+      int32_t tn = count_nl_scalar(buf, sc_from, oldEnd);
       if (tn < 0) return 0;
       nl_acc += tn;
       uint32_t ls = rewind_to_line_start(buf, syncA, oldEnd);
@@ -461,15 +456,22 @@ static int diff_lockstep_json(const uint8_t *buf,
     if (pA > syncA) {
       int32_t nl = nl_acc;
       if (pA > counted_to) {
-        int32_t add = count_nl_tail(buf, counted_to, pA, carry_bs);
+        uint32_t sc_from = counted_to;
+        if (sc_from > syncA && buf[sc_from - 1] == '\\') {
+          if (sc_from < pA && (buf[sc_from] == 'u' || buf[sc_from] == '/')) return 0;
+          sc_from++;
+        }
+        int32_t add = count_nl_scalar(buf, sc_from, pA);
         if (add < 0) return 0;
         nl += add;
       } else if (pA < counted_to) {
-        // Subtract any `\n` in [pA..counted_to) (note: pA is a line start, so carry_bs at pA is 0!)
-        // Wait: if carry_bs == 1 at counted_to, the `\` at counted_to-1 was NOT counted in nl_acc yet!
-        int32_t sub = count_nl_tail(buf, pA, counted_to - (uint32_t)carry_bs, 0);
+        // Subtract newlines in [pA..counted_to), plus 1 if buf[counted_to-1]=='\\' && buf[counted_to]=='n'
+        int32_t sub = count_nl_scalar(buf, pA, counted_to - (buf[counted_to - 1] == '\\' ? 1u : 0u));
         if (sub < 0) return 0;
+        if (buf[counted_to - 1] == '\\' && buf[counted_to] == 'n') sub++;
         nl -= sub;
+      } else {
+        // pA == counted_to: if buf[counted_to-1]=='\\' && buf[counted_to]=='n', that was impossible because pA is a line start!
       }
       if (hb.active) {
         if (kept_since_change + nl > 6) {
@@ -650,22 +652,19 @@ static int diff_lockstep_json(const uint8_t *buf,
   if (g_out_overflow || hb.overflow) return 0;
 
   uint32_t body_end = g_out_pos;
-  uint8_t hdr[96]; uint32_t hp = 0;
-  hdr[hp++] = is_first ? '[' : ','; hdr[hp++] = '"';
-  const char *s1 = "makefun-diff/1 old="; while (*s1) hdr[hp++] = (uint8_t)*s1++;
-  { uint8_t t[12]; int n=0; uint32_t v=(uint32_t)lineA; if(!v) t[n++]='0'; else while(v){t[n++]=(uint8_t)('0'+v%10);v/=10;} while(n) hdr[hp++]=t[--n]; }
-  const char *s2 = " new="; while (*s2) hdr[hp++] = (uint8_t)*s2++;
-  { uint8_t t[12]; int n=0; uint32_t v=(uint32_t)lineB; if(!v) t[n++]='0'; else while(v){t[n++]=(uint8_t)('0'+v%10);v/=10;} while(n) hdr[hp++]=t[--n]; }
-  const char *s3 = " hunks="; while (*s3) hdr[hp++] = (uint8_t)*s3++;
-  { uint8_t t[12]; int n=0; uint32_t v=hb.hunks_count; if(!v) t[n++]='0'; else while(v){t[n++]=(uint8_t)('0'+v%10);v/=10;} while(n) hdr[hp++]=t[--n]; }
-  const char *s4 = " deleted="; while (*s4) hdr[hp++] = (uint8_t)*s4++;
-  { uint8_t t[12]; int n=0; uint32_t v=hb.total_del; if(!v) t[n++]='0'; else while(v){t[n++]=(uint8_t)('0'+v%10);v/=10;} while(n) hdr[hp++]=t[--n]; }
-  const char *s5 = " inserted="; while (*s5) hdr[hp++] = (uint8_t)*s5++;
-  { uint8_t t[12]; int n=0; uint32_t v=hb.total_ins; if(!v) t[n++]='0'; else while(v){t[n++]=(uint8_t)('0'+v%10);v/=10;} while(n) hdr[hp++]=t[--n]; }
-  hdr[hp++] = '\\'; hdr[hp++] = 'n';
+  uint8_t hdr[96];
+  uint8_t *hp = hdr;
+  *hp++ = is_first ? '[' : ','; *hp++ = '"';
+  hp = fmt_str(hp, "makefun-diff/1 old="); hp = fmt_u32(hp, (uint32_t)lineA);
+  hp = fmt_str(hp, " new="); hp = fmt_u32(hp, (uint32_t)lineB);
+  hp = fmt_str(hp, " hunks="); hp = fmt_u32(hp, hb.hunks_count);
+  hp = fmt_str(hp, " deleted="); hp = fmt_u32(hp, hb.total_del);
+  hp = fmt_str(hp, " inserted="); hp = fmt_u32(hp, hb.total_ins);
+  *hp++ = '\\'; *hp++ = 'n';
 
-  uint32_t start_off = HEADER_RESERVE - hp;
-  copy_bytes(g_out_buf + start_off, hdr, hp);
+  uint32_t hlen = (uint32_t)(hp - hdr);
+  uint32_t start_off = HEADER_RESERVE - hlen;
+  copy_bytes(g_out_buf + start_off, hdr, hlen);
   g_out_start = g_out_ptr + start_off;
   g_out_len = body_end - start_off;
   return 1;

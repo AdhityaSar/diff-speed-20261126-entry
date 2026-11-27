@@ -1,5 +1,5 @@
 'use strict';
-require('node:v8').setFlagsFromString('--no-incremental-marking --liftoff-only --no-wasm-tier-up');
+require('node:v8').setFlagsFromString('--no-incremental-marking --liftoff-only');
 
 const fs = require('node:fs');
 const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(__dirname + '/fast.wasm')));
@@ -12,6 +12,7 @@ const outPath = OUTPUT_DIR + '/answers.json';
 
 function runStreaming() {
   const IN_CAP = 4 * 1024 * 1024;
+  const CHUNK = 2621440; // 2.5 MiB initial read to minimize cold pages; grows on -2 if a case is larger
   const OUT_CAP = 1024 * 1024;
   const inPtr = alloc_io(IN_CAP, OUT_CAP);
   const inFd = fs.openSync(inPath, 'r');
@@ -19,12 +20,14 @@ function runStreaming() {
   let avail = 0;
   let eof = false;
   let isFirst = 1;
+  let want = CHUNK;
 
   try {
     while (true) {
-      if (!eof && avail < IN_CAP) {
-        const mem = new Uint8Array(memory.buffer, inPtr + avail, IN_CAP - avail);
-        const n = fs.readSync(inFd, mem, 0, IN_CAP - avail, null);
+      if (!eof && avail < want) {
+        const toRead = Math.min(want - avail, IN_CAP - avail);
+        const mem = new Uint8Array(memory.buffer, inPtr + avail, toRead);
+        const n = fs.readSync(inFd, mem, 0, toRead, null);
         if (n === 0) eof = true;
         else avail += n;
       }
@@ -32,6 +35,7 @@ function runStreaming() {
       const rc = stream_next_case(avail, isFirst);
       if (rc === -2) {
         if (eof || avail >= IN_CAP) return false;
+        want = IN_CAP;
         continue;
       }
       if (rc === 0) return false;
@@ -50,6 +54,7 @@ function runStreaming() {
         new Uint8Array(memory.buffer).copyWithin(inPtr, inPtr + consumed, inPtr + avail);
       }
       avail = rem;
+      want = CHUNK;
       isFirst = 0;
       if (rc === 2 || rc === 3) return true;
     }
