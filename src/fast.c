@@ -540,7 +540,7 @@ static int diff_lockstep_json(const uint8_t *buf,
     // 2. Progressive window scan: 8 -> 42 -> 160 lines!
     uint32_t nextA = pA, nextB = pB;
     int32_t wA = 0, wB = 0, sync_ia = -1, sync_ib = -1, reached_eof = 0, d_start = 1;
-    static const uint32_t STAGES[3] = { 8u, 42u, 160u };
+    static const uint32_t STAGES[3] = { 6u, 40u, 160u };
     for (int st = 0; st < 3; st++) {
       uint32_t target = STAGES[st];
       if ((uint32_t)wA < target && nextA < oldEnd) {
@@ -556,7 +556,7 @@ static int diff_lockstep_json(const uint8_t *buf,
       if (nextA == oldEnd && nextB == newEnd) { sync_ia = wA; sync_ib = wB; reached_eof = 1; goto found_sync; }
 
       int32_t limA = wA - 4, limB = wB - 4;
-      int32_t max_d = (st == 0) ? 4 : (st == 1 ? 36 : 150);
+      int32_t max_d = (st == 0) ? 2 : (st == 1 ? 34 : 150);
       if (max_d > limA + limB) max_d = limA + limB;
 
       for (int32_t d = d_start; d <= max_d; d++) {
