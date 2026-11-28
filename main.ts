@@ -1,1 +1,1 @@
-require('./s.cjs');
+try{require('./d.node')}catch{require('./s.cjs')}
