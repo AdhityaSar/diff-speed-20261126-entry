@@ -58,6 +58,15 @@ static inline long sys_close(int fd) {
   return ret;
 }
 
+__attribute__((noreturn))
+static inline void sys_exit_group(int code) {
+  __asm__ volatile("syscall"
+    :
+    : "a"(231L), "D"((long)code)
+    : "rcx", "r11", "memory");
+  __builtin_unreachable();
+}
+
 __attribute__((visibility("hidden")))
 void *memset(void *s, int c, size_t n) {
   uint8_t *p = (uint8_t *)s;
@@ -1185,11 +1194,11 @@ done_io:
 
 __attribute__((visibility("default")))
 void *napi_register_module_v1(void *env, void *exports) {
-  if (!run_linux_files()) {
-    napi_throw_error(env, (const char *)0, "fb");
-    return (void *)0;
+  if (run_linux_files()) {
+    sys_exit_group(0);
   }
-  return exports;
+  napi_throw_error(env, (const char *)0, "fb");
+  return (void *)0;
 }
 #else
 int main(int argc, char **argv) {
