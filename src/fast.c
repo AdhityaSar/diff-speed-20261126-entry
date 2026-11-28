@@ -16,12 +16,27 @@ static inline void ensure_mem(uint32_t needed) {
   }
 }
 
-__attribute__((noinline))
-static void copy_bytes(uint8_t *dst, const uint8_t *src, uint32_t n) {
+static inline void copy_bytes_fast(uint8_t *dst, const uint8_t *src, uint32_t n) {
   uint32_t i = 0;
   for (; i + 16 <= n; i += 16) wasm_v128_store(dst + i, wasm_v128_load(src + i));
-  for (; i + 8 <= n; i += 8) *(uint64_t *)(dst + i) = *(const uint64_t *)(src + i);
-  for (; i < n; i++) dst[i] = src[i];
+  if (i < n) {
+    if (i + 8 <= n) { *(uint64_t *)(dst + i) = *(const uint64_t *)(src + i); i += 8; }
+    if (i + 4 <= n) { *(uint32_t *)(dst + i) = *(const uint32_t *)(src + i); i += 4; }
+    while (i < n) { dst[i] = src[i]; i++; }
+  }
+}
+
+// Wild-copy: safe when dst has at least 16 bytes of slack past n!
+static inline uint8_t *wild_copy(uint8_t *dst, const uint8_t *src, uint32_t n) {
+  wasm_v128_store(dst, wasm_v128_load(src));
+  if (n > 16) {
+    uint32_t i = 16;
+    do {
+      wasm_v128_store(dst + i, wasm_v128_load(src + i));
+      i += 16;
+    } while (i < n);
+  }
+  return dst + n;
 }
 
 static inline int eq_bytes(const uint8_t *a, const uint8_t *b, uint32_t n) {
@@ -29,35 +44,38 @@ static inline int eq_bytes(const uint8_t *a, const uint8_t *b, uint32_t n) {
   for (; i + 16 <= n; i += 16) {
     if (!wasm_i8x16_all_true(wasm_i8x16_eq(wasm_v128_load(a + i), wasm_v128_load(b + i)))) return 0;
   }
-  for (; i + 8 <= n; i += 8) {
+  if (i + 8 <= n) {
     if (*(const uint64_t *)(a + i) != *(const uint64_t *)(b + i)) return 0;
+    i += 8;
   }
-  for (; i < n; i++) if (a[i] != b[i]) return 0;
+  if (i + 4 <= n) {
+    if (*(const uint32_t *)(a + i) != *(const uint32_t *)(b + i)) return 0;
+    i += 4;
+  }
+  while (i < n) { if (a[i] != b[i]) return 0; i++; }
   return 1;
 }
 
-static inline uint64_t hash_o1(const uint8_t *p, uint32_t n) {
-  uint64_t h = (uint64_t)n * 0x9e3779b97f4a7c15ULL;
+static inline uint32_t hash32(const uint8_t *p, uint32_t n) {
+  uint32_t h = n * 0x9e3779b1u;
   if (n >= 8) {
-    uint64_t w0 = *(const uint64_t *)(p);
-    uint64_t w1 = *(const uint64_t *)(p + ((n - 8) >> 1));
-    uint64_t w2 = *(const uint64_t *)(p + n - 8);
-    h ^= w0 * 0xbf58476d1ce4e5b9ULL;
-    h = (h ^ w1) * 0x94d049bb133111ebULL;
-    h = (h ^ w2) * 0xbf58476d1ce4e5b9ULL;
+    uint32_t w0 = *(const uint32_t *)(p);
+    uint32_t w1 = *(const uint32_t *)(p + (n >> 1) - 2);
+    uint32_t w2 = *(const uint32_t *)(p + n - 4);
+    h = (h ^ w0) * 0x85ebca6bu;
+    h = (h ^ w1) * 0xc2b2ae35u;
+    h ^= w2;
   } else if (n >= 4) {
-    uint64_t w0 = *(const uint32_t *)(p);
-    uint64_t w1 = *(const uint32_t *)(p + n - 4);
-    h = (h ^ w0 ^ (w1 << 32)) * 0xbf58476d1ce4e5b9ULL;
+    h = (h ^ *(const uint32_t *)(p)) * 0x85ebca6bu ^ *(const uint32_t *)(p + n - 4);
   } else {
-    uint64_t w = 0;
+    uint32_t w = 0;
     for (uint32_t i = 0; i < n; i++) w = (w << 8) | p[i];
-    h = (h ^ w) * 0xbf58476d1ce4e5b9ULL;
+    h = (h ^ w) * 0x85ebca6bu;
   }
-  h ^= h >> 30;
-  h *= 0xbf58476d1ce4e5b9ULL;
-  h ^= h >> 27;
-  return h ? h : 1ULL;
+  h ^= h >> 16;
+  h *= 0x85ebca6bu;
+  h ^= h >> 13;
+  return h ? h : 1u;
 }
 
 typedef struct { uint32_t off; uint32_t len; } LineSpan;
@@ -67,21 +85,23 @@ typedef struct { uint32_t off; uint32_t len; } LineSpan;
 typedef struct { uint8_t kind; int32_t count; } EditRun;
 enum { OP_KEEP = 0, OP_DELETE = 1, OP_INSERT = 2 };
 
-static uint32_t g_in_ptr = 0, g_in_cap = 0;
 static uint32_t g_out_ptr = 0, g_out_cap = 0, g_out_start = 0, g_out_len = 0;
-static uint32_t g_scratch_base = 0, g_consumed = 0;
+static uint32_t g_scratch_base = 0;
+static uint32_t g_in_ptr = 0, g_in_cap = 0, g_consumed = 0;
 
-static inline uint32_t align8(uint32_t x) { return (x + 7u) & ~7u; }
+static inline uint32_t align16(uint32_t x) { return (x + 15u) & ~15u; }
 
+// Memory layout: [OUT_BUF (768KB)] [SCRATCH (96KB)] [IN_BUF (3.25MB)]
+// Putting IN_BUF last means pages past the actual read chunk are NEVER touched!
 __attribute__((export_name("alloc_io")))
 uint32_t alloc_io(uint32_t in_size, uint32_t out_cap) {
-  uint32_t base = align8((uint32_t)(uintptr_t)&__heap_base);
-  g_in_ptr = base;
-  g_in_cap = align8(in_size + 64u);
-  g_out_ptr = g_in_ptr + g_in_cap;
-  g_out_cap = align8(out_cap + 128u);
+  uint32_t base = align16((uint32_t)(uintptr_t)&__heap_base);
+  g_out_ptr = base;
+  g_out_cap = align16(out_cap + 128u);
   g_scratch_base = g_out_ptr + g_out_cap;
-  ensure_mem(g_scratch_base + 256u * 1024u);
+  g_in_ptr = g_scratch_base + 96u * 1024u;
+  g_in_cap = align16(in_size + 64u);
+  ensure_mem(g_in_ptr + g_in_cap);
   return g_in_ptr;
 }
 
@@ -93,26 +113,14 @@ static uint8_t *g_out_buf;
 static uint32_t g_out_pos;
 static int g_out_overflow;
 
-static inline void out_byte(uint8_t c) {
-  if (g_out_pos < g_out_cap) g_out_buf[g_out_pos++] = c;
-  else g_out_overflow = 1;
-}
-
-static inline void out_bytes(const uint8_t *p, uint32_t n) {
-  if (g_out_pos + n <= g_out_cap) { copy_bytes(g_out_buf + g_out_pos, p, n); g_out_pos += n; }
-  else g_out_overflow = 1;
-}
-
-__attribute__((noinline))
-static uint8_t *fmt_str(uint8_t *dst, const char *s) {
+static inline uint8_t *fmt_str(uint8_t *dst, const char *s) {
   while (*s) *dst++ = (uint8_t)(*s++);
   return dst;
 }
 
-__attribute__((noinline))
-static uint8_t *fmt_u32(uint8_t *dst, uint32_t v) {
+static inline uint8_t *fmt_u32(uint8_t *dst, uint32_t v) {
+  if (v < 10u) { *dst++ = (uint8_t)('0' + v); return dst; }
   uint8_t tmp[12]; int n = 0;
-  if (v == 0) { *dst++ = '0'; return dst; }
   while (v > 0) { tmp[n++] = (uint8_t)('0' + (v % 10u)); v /= 10u; }
   while (n > 0) *dst++ = tmp[--n];
   return dst;
@@ -136,23 +144,25 @@ static int myers_gap(MyersCtx *ctx, const uint32_t *a, int32_t oldLen,
   if (c0 >= oldLen && c0 >= newLen) { emit_run(ctx, OP_KEEP, c0); return 1; }
 
   int32_t maxEdit = oldLen + newLen;
-  int32_t *V = (int32_t *)(uintptr_t)align8(scratch_cursor);
-  uint32_t trace_start = align8(scratch_cursor + (uint32_t)(2 * maxEdit + 3) * 4u);
+  int32_t *V = (int32_t *)(uintptr_t)align16(scratch_cursor);
+  uint32_t trace_start = align16(scratch_cursor + (uint32_t)(2 * maxEdit + 3) * 4u);
   int32_t *trace = (int32_t *)(uintptr_t)trace_start;
   int32_t offset = maxEdit + 1;
   const int32_t UNDEF = -3;
 
-  ensure_mem(trace_start + 4096u);
   V[offset - 1] = UNDEF; V[offset] = c0 - 1; V[offset + 1] = UNDEF;
   trace[0] = (c0 << 1);
 
   int32_t fin_d = -1, fin_k = 0;
-  uint32_t cur_mem_end = mem_pages_bytes();
+  // Scratch budget check: myers_gap is only called for gaps <= 160 lines, maxEdit <= 320,
+  // trace <= 321*322/2 * 4 = 206KB -> if fin_d > 140, we'd exceed 96KB scratch!
+  // Guard: if maxEdit > 120, check scratch limit (or cap d at 120 and return 0 to fallback).
+  const uint32_t scratch_end = g_in_ptr;
 
   for (int32_t d = 1; d <= maxEdit; d++) {
     uint32_t base = ((uint32_t)d * (uint32_t)(d + 1)) >> 1;
     uint32_t need = trace_start + (base + (uint32_t)d + 2u) * 4u;
-    if (need > cur_mem_end) { ensure_mem(need + 65536u); cur_mem_end = mem_pages_bytes(); }
+    if (need + (uint32_t)(2 * d + 4) * sizeof(EditRun) > scratch_end) return 0;
     V[offset - d - 1] = UNDEF; V[offset + d + 1] = UNDEF;
     for (int32_t k = -d; k <= d; k += 2) {
       int32_t remOld = V[offset + k - 1], addOld = V[offset + k + 1];
@@ -174,8 +184,7 @@ static int myers_gap(MyersCtx *ctx, const uint32_t *a, int32_t oldLen,
   return 0;
 bt:
   {
-    uint32_t rev_off = align8(trace_start + (((uint32_t)(fin_d + 1) * (uint32_t)(fin_d + 2)) >> 1) * 4u);
-    ensure_mem(rev_off + (uint32_t)(2 * fin_d + 2) * sizeof(EditRun));
+    uint32_t rev_off = align16(trace_start + (((uint32_t)(fin_d + 1) * (uint32_t)(fin_d + 2)) >> 1) * 4u);
     EditRun *rev = (EditRun *)(uintptr_t)rev_off;
     uint32_t rlen = 0;
     int32_t d = fin_d, k = fin_k;
@@ -219,9 +228,35 @@ static int32_t find_json_str_end(const uint8_t *buf, uint32_t len, uint32_t pos)
   return -2;
 }
 
-__attribute__((noinline))
+// Fast single-line end finder: returns position right after `\n`, or `end` (setting *bare=1), or -1 on bad escape.
+static inline int32_t find_one_line_end(const uint8_t *buf, uint32_t pos, uint32_t end, uint32_t *bare) {
+  const v128_t v_bs = wasm_i8x16_splat('\\');
+  *bare = 0;
+  while (pos + 16 <= end) {
+    int32_t mask = wasm_i8x16_bitmask(wasm_i8x16_eq(wasm_v128_load(buf + pos), v_bs));
+    if (mask == 0) { pos += 16; continue; }
+    pos += (uint32_t)__builtin_ctz((uint32_t)mask);
+    if (pos + 1 >= end) return -1;
+    uint8_t c = buf[pos + 1];
+    if (c == 'n') return (int32_t)(pos + 2);
+    if (c == 'u' || c == '/') return -1;
+    pos += 2;
+  }
+  while (pos < end) {
+    if (buf[pos] == '\\') {
+      if (pos + 1 >= end) return -1;
+      uint8_t c = buf[pos + 1];
+      if (c == 'n') return (int32_t)(pos + 2);
+      if (c == 'u' || c == '/') return -1;
+      pos += 2;
+    } else pos++;
+  }
+  *bare = BARE_FLAG;
+  return (int32_t)end;
+}
+
 static int32_t scan_k_json_lines(const uint8_t *buf, uint32_t pos, uint32_t end,
-                                 LineSpan *lines, uint64_t *hashes,
+                                 LineSpan *lines, uint32_t *hashes,
                                  uint32_t max_n, uint32_t *next_pos) {
   uint32_t count = 0, line_start = pos;
   const v128_t v_bs = wasm_i8x16_splat('\\');
@@ -241,7 +276,7 @@ static int32_t scan_k_json_lines(const uint8_t *buf, uint32_t pos, uint32_t end,
       pos += 2;
       uint32_t l = pos - line_start;
       lines[count].off = line_start; lines[count].len = l;
-      hashes[count] = hash_o1(buf + line_start, l);
+      if (hashes) hashes[count] = hash32(buf + line_start, l);
       count++; line_start = pos;
     } else if (c == 'u' || c == '/') return -1;
     else pos += 2;
@@ -249,7 +284,7 @@ static int32_t scan_k_json_lines(const uint8_t *buf, uint32_t pos, uint32_t end,
   if (pos == end && end > line_start && count < max_n) {
     uint32_t l = end - line_start;
     lines[count].off = line_start; lines[count].len = l | BARE_FLAG;
-    hashes[count] = hash_o1(buf + line_start, l);
+    if (hashes) hashes[count] = hash32(buf + line_start, l);
     count++; line_start = end;
   }
   *next_pos = line_start;
@@ -270,7 +305,38 @@ static int32_t count_nl_scalar(const uint8_t *buf, uint32_t pos, uint32_t end) {
   return nl;
 }
 
-static uint32_t rewind_to_line_start(const uint8_t *buf, uint32_t str_start, uint32_t pos) {
+// Check 64-byte block for bad escapes (\\, \u, \/) — cold path only!
+static int check_escapes_64(const uint8_t *p) {
+  for (uint32_t i = 0; i < 64; i++) {
+    if (p[i] == '\\') {
+      uint8_t c = p[i + 1];
+      if (c == '\\' || c == 'u' || c == '/') return 0;
+    }
+  }
+  return 1;
+}
+
+// SIMD backwards rewind to start of current line (right after `\n`)
+static inline uint32_t rewind_to_line_start(const uint8_t *buf, uint32_t str_start, uint32_t pos) {
+  const v128_t v_bs = wasm_i8x16_splat('\\');
+  const v128_t v_n  = wasm_i8x16_splat('n');
+  while (pos >= str_start + 17u) {
+    uint32_t base = pos - 17u;
+    v128_t a = wasm_v128_load(buf + base);
+    v128_t s = wasm_v128_load(buf + base + 1);
+    uint32_t m = (uint32_t)wasm_i8x16_bitmask(wasm_v128_and(wasm_i8x16_eq(a, v_bs), wasm_i8x16_eq(s, v_n)));
+    if (m == 0) { pos -= 16u; continue; }
+    // Highest set bit in m (16-bit)
+    while (m) {
+      uint32_t bit = 31u - (uint32_t)__builtin_clz(m);
+      uint32_t q = base + bit;
+      uint32_t bs = 0, r = q;
+      while (r > str_start && buf[r - 1] == '\\') { bs++; r--; }
+      if ((bs & 1u) == 0) return q + 2u;
+      m &= ~(1u << bit);
+    }
+    pos -= 16u;
+  }
   while (pos > str_start) {
     if (pos >= str_start + 2 && buf[pos - 1] == 'n' && buf[pos - 2] == '\\') {
       uint32_t bs = 0, q = pos - 2;
@@ -299,37 +365,91 @@ typedef struct {
   int32_t hunk_old_start, hunk_new_start, hunk_old_end, hunk_new_end;
   uint8_t *ops;
   LineSpan *spans;
-  uint32_t len, cap, hunks_count, total_del, total_ins;
+  uint32_t len, cap, total_bytes, hunks_count, total_del, total_ins;
   int overflow;
 } HunkBuf;
 
 static inline void hb_push(HunkBuf *hb, uint8_t op, LineSpan sp) {
-  if (hb->len < hb->cap) { hb->ops[hb->len] = op; hb->spans[hb->len] = sp; hb->len++; }
-  else hb->overflow = 1;
+  if (__builtin_expect(hb->len < hb->cap, 1)) {
+    hb->ops[hb->len] = op;
+    hb->spans[hb->len] = sp;
+    hb->len++;
+    hb->total_bytes += (sp.len & LEN_MASK) + 6u;
+  } else hb->overflow = 1;
 }
 
 __attribute__((noinline))
 static void hb_flush(HunkBuf *hb) {
   if (!hb->active) return;
   hb->hunks_count++;
-  uint8_t hdr[64];
-  uint8_t *p = hdr;
-  *p++ = '@'; *p++ = ' ';
-  p = fmt_u32(p, (uint32_t)(hb->hunk_old_start + 1)); *p++ = ' ';
-  p = fmt_u32(p, (uint32_t)(hb->hunk_old_end - hb->hunk_old_start)); *p++ = ' ';
-  p = fmt_u32(p, (uint32_t)(hb->hunk_new_start + 1)); *p++ = ' ';
-  p = fmt_u32(p, (uint32_t)(hb->hunk_new_end - hb->hunk_new_start));
-  *p++ = '\\'; *p++ = 'n';
-  out_bytes(hdr, (uint32_t)(p - hdr));
+  if (__builtin_expect(g_out_pos + hb->total_bytes + 64u > g_out_cap, 0)) {
+    g_out_overflow = 1;
+    hb->active = 0; hb->len = 0; hb->total_bytes = 0;
+    return;
+  }
+  uint8_t *dst = g_out_buf + g_out_pos;
+  *dst++ = '@'; *dst++ = ' ';
+  dst = fmt_u32(dst, (uint32_t)(hb->hunk_old_start + 1)); *dst++ = ' ';
+  dst = fmt_u32(dst, (uint32_t)(hb->hunk_old_end - hb->hunk_old_start)); *dst++ = ' ';
+  dst = fmt_u32(dst, (uint32_t)(hb->hunk_new_start + 1)); *dst++ = ' ';
+  dst = fmt_u32(dst, (uint32_t)(hb->hunk_new_end - hb->hunk_new_start));
+  *dst++ = '\\'; *dst++ = 'n';
 
   const uint8_t *buf = hb->buf;
-  for (uint32_t i = 0; i < hb->len; i++) {
-    uint32_t l = hb->spans[i].len;
-    out_byte(hb->ops[i]);
-    out_bytes(buf + hb->spans[i].off, l & LEN_MASK);
-    if (l & BARE_FLAG) out_bytes((const uint8_t *)"\\n%\\n", 5);
+  const uint8_t *ops = hb->ops;
+  const LineSpan *spans = hb->spans;
+  uint32_t n = hb->len;
+  for (uint32_t i = 0; i < n; i++) {
+    uint32_t l = spans[i].len;
+    uint32_t bl = l & LEN_MASK;
+    *dst++ = ops[i];
+    dst = wild_copy(dst, buf + spans[i].off, bl);
+    if (__builtin_expect((l & BARE_FLAG) != 0, 0)) {
+      dst[0] = '\\'; dst[1] = 'n'; dst[2] = '%'; dst[3] = '\\'; dst[4] = 'n';
+      dst += 5;
+    }
   }
-  hb->active = 0; hb->len = 0;
+  g_out_pos = (uint32_t)(dst - g_out_buf);
+  hb->active = 0; hb->len = 0; hb->total_bytes = 0;
+}
+
+// Fast-path anchor check for 1-line edits: checks if 4 consecutive lines at (qA, qB) match
+// identically, at least 3 have len >= 16, and the first line differs from forbidden lines.
+static inline int check_fast_anchor(const uint8_t *buf,
+                                    uint32_t qA, uint32_t oldEnd,
+                                    uint32_t qB, uint32_t newEnd,
+                                    uint32_t forbidA_off, uint32_t forbidA_len,
+                                    uint32_t forbidB_off, uint32_t forbidB_len) {
+  // Quick 16B mismatch rejection (rejects 99%+ of non-matches in 1 SIMD op!)
+  if (qA + 16 <= oldEnd && qB + 16 <= newEnd) {
+    if (!wasm_i8x16_all_true(wasm_i8x16_eq(wasm_v128_load(buf + qA), wasm_v128_load(buf + qB)))) return 0;
+  }
+  uint32_t pA = qA, pB = qB;
+  int long_cnt = 0;
+  for (int t = 0; t < 4; t++) {
+    if (pA >= oldEnd || pB >= newEnd) return 0;
+    uint32_t bA = 0, bB = 0;
+    int32_t eA = find_one_line_end(buf, pA, oldEnd, &bA);
+    if (eA < 0) return 0;
+    uint32_t lA = (uint32_t)eA - pA;
+    if (pB + lA > newEnd) return 0;
+    if (bA) {
+      if (pB + lA != newEnd) return 0;
+      if (!eq_bytes(buf + pA, buf + pB, lA)) return 0;
+      bB = BARE_FLAG;
+    } else {
+      if (!eq_bytes(buf + pA, buf + pB, lA)) return 0;
+    }
+    if (t == 0) {
+      uint32_t l0 = lA | bA;
+      if (forbidA_len && l0 == forbidA_len && eq_bytes(buf + pA, buf + forbidA_off, lA)) return 0;
+      if (forbidB_len && l0 == forbidB_len && eq_bytes(buf + pA, buf + forbidB_off, lA)) return 0;
+    }
+    if (lA >= 16) long_cnt++;
+    pA = (uint32_t)eA;
+    pB += lA;
+  }
+  return long_cnt >= 3;
 }
 
 __attribute__((noinline))
@@ -342,37 +462,42 @@ static int diff_lockstep_json(const uint8_t *buf,
   g_out_pos = HEADER_RESERVE;
   g_out_overflow = 0;
 
-  uint32_t cur = align8(scratch_start);
+  uint32_t cur = align16(scratch_start);
   const uint32_t WIN_MAX = 160u;
-  LineSpan *winA = (LineSpan *)(uintptr_t)cur; cur = align8(cur + WIN_MAX * sizeof(LineSpan));
-  LineSpan *winB = (LineSpan *)(uintptr_t)cur; cur = align8(cur + WIN_MAX * sizeof(LineSpan));
-  uint64_t *hA = (uint64_t *)(uintptr_t)cur; cur = align8(cur + WIN_MAX * 8u);
-  uint64_t *hB = (uint64_t *)(uintptr_t)cur; cur = align8(cur + WIN_MAX * 8u);
-  uint32_t *idA = (uint32_t *)(uintptr_t)cur; cur = align8(cur + WIN_MAX * 4u);
-  uint32_t *idB = (uint32_t *)(uintptr_t)cur; cur = align8(cur + WIN_MAX * 4u);
-  EditRun *runs = (EditRun *)(uintptr_t)cur; cur = align8(cur + (WIN_MAX * 2u + 8u) * sizeof(EditRun));
+  LineSpan *winA = (LineSpan *)(uintptr_t)cur; cur = align16(cur + WIN_MAX * sizeof(LineSpan));
+  LineSpan *winB = (LineSpan *)(uintptr_t)cur; cur = align16(cur + WIN_MAX * sizeof(LineSpan));
+  uint32_t *hA = (uint32_t *)(uintptr_t)cur; cur = align16(cur + WIN_MAX * 4u);
+  uint32_t *hB = (uint32_t *)(uintptr_t)cur; cur = align16(cur + WIN_MAX * 4u);
+  uint32_t *idA = (uint32_t *)(uintptr_t)cur; cur = align16(cur + WIN_MAX * 4u);
+  uint32_t *idB = (uint32_t *)(uintptr_t)cur; cur = align16(cur + WIN_MAX * 4u);
+  EditRun *runs = (EditRun *)(uintptr_t)cur; cur = align16(cur + (WIN_MAX * 2u + 8u) * sizeof(EditRun));
+
+  // Small hash table for O(W) sync search and ID assignment
+  int16_t *ht_head = (int16_t *)(uintptr_t)cur; cur = align16(cur + 256u * 2u);
+  int16_t *ht_next = (int16_t *)(uintptr_t)cur; cur = align16(cur + WIN_MAX * 2u);
 
   const uint32_t HB_CAP = 2048u;
-  HunkBuf hb = { buf, 0, 0, 0, 0, 0, (uint8_t *)(uintptr_t)cur, NULL, 0, HB_CAP, 0, 0, 0, 0 };
-  cur = align8(cur + HB_CAP);
-  hb.spans = (LineSpan *)(uintptr_t)cur; cur = align8(cur + HB_CAP * sizeof(LineSpan));
+  HunkBuf hb = { buf, 0, 0, 0, 0, 0, (uint8_t *)(uintptr_t)cur, NULL, 0, HB_CAP, 0, 0, 0, 0, 0 };
+  cur = align16(cur + HB_CAP);
+  hb.spans = (LineSpan *)(uintptr_t)cur; cur = align16(cur + HB_CAP * sizeof(LineSpan));
   uint32_t myers_scratch = cur;
-  ensure_mem(myers_scratch + 128u * 1024u);
 
   uint32_t origOldEnd = oldEnd;
-  // Strip exact common suffix of lines BEFORE lockstep (matches makefun-diff 1.0.0's suffix strip!)
+  // SIMD common suffix strip!
   int32_t suffix_lines = 0;
   {
     uint32_t sA = oldEnd, sB = newEnd;
+    while (sA >= oldStart + 16u && sB >= newStart + 16u) {
+      if (wasm_i8x16_all_true(wasm_i8x16_eq(wasm_v128_load(buf + sA - 16), wasm_v128_load(buf + sB - 16)))) {
+        sA -= 16u; sB -= 16u;
+      } else break;
+    }
     while (sA > oldStart && sB > newStart && buf[sA - 1] == buf[sB - 1]) { sA--; sB--; }
-    // Advance sA (and sB by same delta) to the start of the first FULL matching line in the suffix
     if (sA < oldEnd) {
       if (sA > oldStart || sB > newStart) {
-        // Check if sA is already at a line start (either sA == oldStart or preceded by unescaped `\n`)
         uint32_t lsA = rewind_to_line_start(buf, oldStart, sA);
         uint32_t lsB = rewind_to_line_start(buf, newStart, sB);
         if (lsA != sA || lsB != sB) {
-          // Advance past the current partial line to the next `\n`
           uint32_t q = sA;
           while (q < oldEnd) {
             if (buf[q] == '\\') {
@@ -404,11 +529,10 @@ static int diff_lockstep_json(const uint8_t *buf,
 
   const v128_t v_bs = wasm_i8x16_splat('\\');
   const v128_t v_n  = wasm_i8x16_splat('n');
-  const v128_t v_u  = wasm_i8x16_splat('u');
-  const v128_t v_sl = wasm_i8x16_splat('/');
+  const v128_t v_r  = wasm_i8x16_splat('r');
 
   while (pA < oldEnd || pB < newEnd) {
-    // 1. BRANCHLESS FUSED 64-BYTE SIMD LOCKSTEP + `\n` COUNTING!
+    // 1. ULTRA-FAST 64-BYTE SIMD LOCKSTEP + `\n` COUNTING
     uint32_t syncA = pA;
     uint32_t counted_to = pA;
     int32_t nl_acc = 0;
@@ -421,28 +545,30 @@ static int diff_lockstep_json(const uint8_t *buf,
       v128_t e0 = wasm_i8x16_eq(a0, b0), e1 = wasm_i8x16_eq(a1, b1);
       v128_t e2 = wasm_i8x16_eq(a2, b2), e3 = wasm_i8x16_eq(a3, b3);
       if (wasm_i8x16_all_true(wasm_v128_and(wasm_v128_and(e0, e1), wasm_v128_and(e2, e3)))) {
-        v128_t s0 = wasm_v128_load(buf + pA + 1);
-        v128_t s1 = wasm_v128_load(buf + pA + 17);
-        v128_t s2 = wasm_v128_load(buf + pA + 33);
-        v128_t s3 = wasm_v128_load(buf + pA + 49);
-
         v128_t bs0 = wasm_i8x16_eq(a0, v_bs), bs1 = wasm_i8x16_eq(a1, v_bs);
         v128_t bs2 = wasm_i8x16_eq(a2, v_bs), bs3 = wasm_i8x16_eq(a3, v_bs);
-
-        // Check for rare `\\`, `\u`, `\/` in all 64 bytes at once!
-        v128_t bad0 = wasm_v128_and(bs0, wasm_v128_or(wasm_i8x16_eq(s0, v_bs), wasm_v128_or(wasm_i8x16_eq(s0, v_u), wasm_i8x16_eq(s0, v_sl))));
-        v128_t bad1 = wasm_v128_and(bs1, wasm_v128_or(wasm_i8x16_eq(s1, v_bs), wasm_v128_or(wasm_i8x16_eq(s1, v_u), wasm_i8x16_eq(s1, v_sl))));
-        v128_t bad2 = wasm_v128_and(bs2, wasm_v128_or(wasm_i8x16_eq(s2, v_bs), wasm_v128_or(wasm_i8x16_eq(s2, v_u), wasm_i8x16_eq(s2, v_sl))));
-        v128_t bad3 = wasm_v128_and(bs3, wasm_v128_or(wasm_i8x16_eq(s3, v_bs), wasm_v128_or(wasm_i8x16_eq(s3, v_u), wasm_i8x16_eq(s3, v_sl))));
-        if (__builtin_expect(wasm_v128_any_true(wasm_v128_or(wasm_v128_or(bad0, bad1), wasm_v128_or(bad2, bad3))), 0)) {
-          return 0; // rare escape -> fallback
+        if (wasm_v128_any_true(wasm_v128_or(wasm_v128_or(bs0, bs1), wasm_v128_or(bs2, bs3)))) {
+          v128_t s0 = wasm_v128_load(buf + pA + 1);
+          v128_t s1 = wasm_v128_load(buf + pA + 17);
+          v128_t s2 = wasm_v128_load(buf + pA + 33);
+          v128_t s3 = wasm_v128_load(buf + pA + 49);
+          v128_t n0 = wasm_i8x16_eq(s0, v_n), n1 = wasm_i8x16_eq(s1, v_n);
+          v128_t n2 = wasm_i8x16_eq(s2, v_n), n3 = wasm_i8x16_eq(s3, v_n);
+          v128_t bad = wasm_v128_or(
+            wasm_v128_or(wasm_v128_andnot(bs0, wasm_v128_or(n0, wasm_i8x16_eq(s0, v_r))),
+                         wasm_v128_andnot(bs1, wasm_v128_or(n1, wasm_i8x16_eq(s1, v_r)))),
+            wasm_v128_or(wasm_v128_andnot(bs2, wasm_v128_or(n2, wasm_i8x16_eq(s2, v_r))),
+                         wasm_v128_andnot(bs3, wasm_v128_or(n3, wasm_i8x16_eq(s3, v_r))))
+          );
+          if (__builtin_expect(wasm_v128_any_true(bad), 0)) {
+            if (!check_escapes_64(buf + pA)) return 0;
+          }
+          uint32_t m0 = (uint32_t)wasm_i8x16_bitmask(wasm_v128_and(bs0, n0));
+          uint32_t m1 = (uint32_t)wasm_i8x16_bitmask(wasm_v128_and(bs1, n1));
+          uint32_t m2 = (uint32_t)wasm_i8x16_bitmask(wasm_v128_and(bs2, n2));
+          uint32_t m3 = (uint32_t)wasm_i8x16_bitmask(wasm_v128_and(bs3, n3));
+          nl_acc += __builtin_popcount(m0 | (m1 << 16)) + __builtin_popcount(m2 | (m3 << 16));
         }
-
-        uint32_t m0 = (uint32_t)wasm_i8x16_bitmask(wasm_v128_and(bs0, wasm_i8x16_eq(s0, v_n)));
-        uint32_t m1 = (uint32_t)wasm_i8x16_bitmask(wasm_v128_and(bs1, wasm_i8x16_eq(s1, v_n)));
-        uint32_t m2 = (uint32_t)wasm_i8x16_bitmask(wasm_v128_and(bs2, wasm_i8x16_eq(s2, v_n)));
-        uint32_t m3 = (uint32_t)wasm_i8x16_bitmask(wasm_v128_and(bs3, wasm_i8x16_eq(s3, v_n)));
-        nl_acc += __builtin_popcount(m0 | (m1 << 16)) + __builtin_popcount(m2 | (m3 << 16));
         pA += 64; pB += 64;
         counted_to = pA;
         continue;
@@ -456,8 +582,6 @@ static int diff_lockstep_json(const uint8_t *buf,
     }
     while (pA < oldEnd && pB < newEnd && buf[pA] == buf[pB]) { pA++; pB++; }
     if (pA == oldEnd && pB == newEnd) {
-      // Note: if counted_to > syncA and buf[counted_to - 1] == '\\' && buf[counted_to] == 'n',
-      // that `\n` was ALREADY counted by s3's lane 15! So start scalar count at counted_to + 1 if so!
       uint32_t sc_from = counted_to;
       if (sc_from > syncA && buf[sc_from - 1] == '\\') {
         if (sc_from < oldEnd && (buf[sc_from] == 'u' || buf[sc_from] == '/')) return 0;
@@ -475,8 +599,8 @@ static int diff_lockstep_json(const uint8_t *buf,
         }
         int32_t need = 3 - emitted;
         if (need > 0) {
-          uint32_t sp = syncA; LineSpan tmpL[3]; uint64_t tmpH[3];
-          int32_t sc = scan_k_json_lines(buf, syncA, oldEnd, tmpL, tmpH, (uint32_t)need, &sp);
+          uint32_t sp = syncA; LineSpan tmpL[3];
+          int32_t sc = scan_k_json_lines(buf, syncA, oldEnd, tmpL, NULL, (uint32_t)need, &sp);
           if (sc < 0) return 0;
           for (int32_t t = 0; t < sc && t < need; t++) { hb_push(&hb, '=', tmpL[t]); hb.hunk_old_end++; hb.hunk_new_end++; }
         }
@@ -503,13 +627,10 @@ static int diff_lockstep_json(const uint8_t *buf,
         if (add < 0) return 0;
         nl += add;
       } else if (pA < counted_to) {
-        // Subtract newlines in [pA..counted_to), plus 1 if buf[counted_to-1]=='\\' && buf[counted_to]=='n'
         int32_t sub = count_nl_scalar(buf, pA, counted_to - (buf[counted_to - 1] == '\\' ? 1u : 0u));
         if (sub < 0) return 0;
         if (buf[counted_to - 1] == '\\' && buf[counted_to] == 'n') sub++;
         nl -= sub;
-      } else {
-        // pA == counted_to: if buf[counted_to-1]=='\\' && buf[counted_to]=='n', that was impossible because pA is a line start!
       }
       if (hb.active) {
         if (kept_since_change + nl > 6) {
@@ -519,16 +640,16 @@ static int diff_lockstep_json(const uint8_t *buf,
           }
           int32_t need = 3 - emitted;
           if (need > 0) {
-            uint32_t sp = syncA; LineSpan tmpL[3]; uint64_t tmpH[3];
-            int32_t sc = scan_k_json_lines(buf, syncA, pA, tmpL, tmpH, (uint32_t)need, &sp);
+            uint32_t sp = syncA; LineSpan tmpL[3];
+            int32_t sc = scan_k_json_lines(buf, syncA, pA, tmpL, NULL, (uint32_t)need, &sp);
             if (sc < 0) return 0;
             for (int32_t t = 0; t < sc; t++) { hb_push(&hb, '=', tmpL[t]); hb.hunk_old_end++; hb.hunk_new_end++; }
           }
           hb_flush(&hb);
           trailing_cnt = 0;
         } else {
-          uint32_t sp = syncA; LineSpan tmpL[6]; uint64_t tmpH[6];
-          int32_t sc = scan_k_json_lines(buf, syncA, pA, tmpL, tmpH, (uint32_t)nl, &sp);
+          uint32_t sp = syncA; LineSpan tmpL[6];
+          int32_t sc = scan_k_json_lines(buf, syncA, pA, tmpL, NULL, (uint32_t)nl, &sp);
           if (sc < 0) return 0;
           for (int32_t t = 0; t < sc; t++) trailing_buf[trailing_cnt++] = tmpL[t];
         }
@@ -537,10 +658,75 @@ static int diff_lockstep_json(const uint8_t *buf,
       lineA += nl; lineB += nl;
     }
 
-    // 2. Progressive window scan: 8 -> 42 -> 160 lines!
+    // 2. ULTRA-FAST DIRECT 1-LINE EDIT PATH (DELETE / INSERT / REPLACE) — ZERO HASH, ZERO MYERS!
+    int32_t wA = 0, wB = 0;
     uint32_t nextA = pA, nextB = pB;
-    int32_t wA = 0, wB = 0, sync_ia = -1, sync_ib = -1, reached_eof = 0, d_start = 1;
-    static const uint32_t STAGES[3] = { 6u, 40u, 160u };
+    if (pA < oldEnd && pB < newEnd) {
+      uint32_t bA0 = 0, bB0 = 0;
+      int32_t eA0 = find_one_line_end(buf, pA, oldEnd, &bA0);
+      int32_t eB0 = find_one_line_end(buf, pB, newEnd, &bB0);
+      if (eA0 < 0 || eB0 < 0) return 0;
+      LineSpan spA0 = { pA, ((uint32_t)eA0 - pA) | bA0 };
+      LineSpan spB0 = { pB, ((uint32_t)eB0 - pB) | bB0 };
+
+      int fast_kind = 0; // 1 = del 1, 2 = ins 1, 3 = rep 1-for-1
+      if (check_fast_anchor(buf, (uint32_t)eA0, oldEnd, pB, newEnd, spA0.off, spA0.len, 0, 0)) {
+        fast_kind = 1;
+      } else if (check_fast_anchor(buf, pA, oldEnd, (uint32_t)eB0, newEnd, 0, 0, spB0.off, spB0.len)) {
+        fast_kind = 2;
+      } else if (check_fast_anchor(buf, (uint32_t)eA0, oldEnd, (uint32_t)eB0, newEnd, spA0.off, spA0.len, spB0.off, spB0.len)) {
+        fast_kind = 3;
+      }
+
+      if (fast_kind != 0) {
+        if (!hb.active) {
+          int32_t lead = lineA < 3 ? lineA : 3;
+          hb.active = 1;
+          hb.hunk_old_start = lineA - lead; hb.hunk_new_start = lineB - lead;
+          hb.hunk_old_end = hb.hunk_old_start; hb.hunk_new_end = hb.hunk_new_start;
+          hb.len = 0; hb.total_bytes = 0;
+          if (lead > 0) {
+            LineSpan prev3[3];
+            uint32_t got = get_prev_3_lines(buf, oldStart, pA, prev3);
+            for (int32_t t = 0; t < lead; t++) {
+              hb_push(&hb, '=', prev3[got - (uint32_t)lead + (uint32_t)t]);
+              hb.hunk_old_end++; hb.hunk_new_end++;
+            }
+          }
+        } else {
+          for (uint32_t t = 0; t < trailing_cnt; t++) {
+            hb_push(&hb, '=', trailing_buf[t]); hb.hunk_old_end++; hb.hunk_new_end++;
+          }
+          trailing_cnt = 0;
+        }
+        if (fast_kind == 1) {
+          hb_push(&hb, '-', spA0); hb.hunk_old_end++; hb.total_del++;
+          pA = (uint32_t)eA0; lineA++;
+        } else if (fast_kind == 2) {
+          hb_push(&hb, '+', spB0); hb.hunk_new_end++; hb.total_ins++;
+          pB = (uint32_t)eB0; lineB++;
+        } else {
+          hb_push(&hb, '-', spA0); hb.hunk_old_end++; hb.total_del++;
+          hb_push(&hb, '+', spB0); hb.hunk_new_end++; hb.total_ins++;
+          pA = (uint32_t)eA0; pB = (uint32_t)eB0; lineA++; lineB++;
+        }
+        kept_since_change = 0; trailing_cnt = 0;
+        if (hb.overflow) return 0;
+        continue;
+      }
+
+      // Reuse already-scanned line 0!
+      winA[0] = spA0; hA[0] = hash32(buf + spA0.off, spA0.len & LEN_MASK); wA = 1; nextA = (uint32_t)eA0;
+      winB[0] = spB0; hB[0] = hash32(buf + spB0.off, spB0.len & LEN_MASK); wB = 1; nextB = (uint32_t)eB0;
+    }
+
+    // 3. Progressive window scan: 10 -> 44 -> 160 lines with O(W) hash table sync!
+    int32_t sync_ia = -1, sync_ib = -1, reached_eof = 0;
+    static const uint32_t STAGES[3] = { 10u, 44u, 160u };
+    static const int32_t MAX_DS[3]  = { 6,   36,  150  };
+    int32_t prev_wB = 0;
+    for (int i = 0; i < 256; i++) ht_head[i] = -1;
+
     for (int st = 0; st < 3; st++) {
       uint32_t target = STAGES[st];
       if ((uint32_t)wA < target && nextA < oldEnd) {
@@ -555,16 +741,28 @@ static int diff_lockstep_json(const uint8_t *buf,
       }
       if (nextA == oldEnd && nextB == newEnd) { sync_ia = wA; sync_ib = wB; reached_eof = 1; goto found_sync; }
 
-      int32_t limA = wA - 4, limB = wB - 4;
-      int32_t max_d = (st == 0) ? 2 : (st == 1 ? 34 : 150);
+      // Insert newly scanned winB lines into ht_head/ht_next
+      int32_t limB = wB - 4;
+      for (int32_t ib = prev_wB; ib <= limB; ib++) {
+        uint32_t slot = hB[ib] & 255u;
+        ht_next[ib] = ht_head[slot];
+        ht_head[slot] = (int16_t)ib;
+      }
+      if (limB + 1 > prev_wB) prev_wB = limB + 1;
+
+      int32_t limA = wA - 4;
+      int32_t max_d = MAX_DS[st];
       if (max_d > limA + limB) max_d = limA + limB;
 
-      for (int32_t d = d_start; d <= max_d; d++) {
-        int32_t ia_min = d - limB; if (ia_min < 0) ia_min = 0;
-        int32_t ia_max = d; if (ia_max > limA) ia_max = limA;
-        for (int32_t ia = ia_min; ia <= ia_max; ia++) {
-          int32_t ib = d - ia;
-          if (hA[ia] != hB[ib] || winA[ia].len != winB[ib].len) continue;
+      int32_t best_d = max_d + 1;
+      int32_t best_ia = -1, best_ib = -1;
+
+      for (int32_t ia = 0; ia <= limA && ia < best_d; ia++) {
+        uint32_t ha0 = hA[ia], la0 = winA[ia].len;
+        for (int16_t ib = ht_head[ha0 & 255u]; ib >= 0; ib = ht_next[ib]) {
+          int32_t d = ia + ib;
+          if (d >= best_d || d == 0) continue;
+          if (hB[ib] != ha0 || winB[ib].len != la0) continue;
           if (hA[ia + 1] != hB[ib + 1] || winA[ia + 1].len != winB[ib + 1].len) continue;
           if (hA[ia + 2] != hB[ib + 2] || winA[ia + 2].len != winB[ib + 2].len) continue;
           if (hA[ia + 3] != hB[ib + 3] || winA[ia + 3].len != winB[ib + 3].len) continue;
@@ -577,7 +775,6 @@ static int diff_lockstep_json(const uint8_t *buf,
           }
           if (!ok || long_cnt < 3) continue;
 
-          uint64_t ha0 = hA[ia]; uint32_t la0 = winA[ia].len;
           int uniq = 1;
           for (int32_t u = 0; u < ia; u++) {
             if (hA[u] == ha0 && winA[u].len == la0 && eq_bytes(buf + winA[u].off, buf + winA[ia].off, la0 & LEN_MASK)) { uniq = 0; break; }
@@ -588,27 +785,44 @@ static int diff_lockstep_json(const uint8_t *buf,
           }
           if (!uniq) continue;
 
-          sync_ia = ia; sync_ib = ib; goto found_sync;
+          if (d < best_d || (d == best_d && ia < best_ia)) {
+            best_d = d; best_ia = ia; best_ib = ib;
+          }
         }
       }
-      d_start = max_d + 1;
+      if (best_ia >= 0) { sync_ia = best_ia; sync_ib = best_ib; goto found_sync; }
     }
     return 0;
 
   found_sync:
     {
+      // O(W) ID assignment using ht_head/ht_next on winA!
+      for (int i = 0; i < 256; i++) ht_head[i] = -1;
       uint32_t next_id = 1;
       for (int32_t i = 0; i < sync_ia; i++) {
+        uint32_t hi = hA[i], li = winA[i].len;
+        uint32_t slot = hi & 255u;
         uint32_t found = 0;
-        for (int32_t k = 0; k < i; k++) {
-          if (hA[k] == hA[i] && winA[k].len == winA[i].len && eq_bytes(buf + winA[k].off, buf + winA[i].off, winA[i].len & LEN_MASK)) { found = idA[k]; break; }
+        for (int16_t k = ht_head[slot]; k >= 0; k = ht_next[k]) {
+          if (hA[k] == hi && winA[k].len == li && eq_bytes(buf + winA[k].off, buf + winA[i].off, li & LEN_MASK)) {
+            found = idA[k]; break;
+          }
         }
-        idA[i] = found ? found : next_id++;
+        if (found) {
+          idA[i] = found;
+        } else {
+          idA[i] = next_id++;
+          ht_next[i] = ht_head[slot];
+          ht_head[slot] = (int16_t)i;
+        }
       }
       for (int32_t j = 0; j < sync_ib; j++) {
+        uint32_t hj = hB[j], lj = winB[j].len;
         uint32_t found = 0;
-        for (int32_t k = 0; k < sync_ia; k++) {
-          if (hA[k] == hB[j] && winA[k].len == winB[j].len && eq_bytes(buf + winA[k].off, buf + winB[j].off, winB[j].len & LEN_MASK)) { found = idA[k]; break; }
+        for (int16_t k = ht_head[hj & 255u]; k >= 0; k = ht_next[k]) {
+          if (hA[k] == hj && winA[k].len == lj && eq_bytes(buf + winA[k].off, buf + winB[j].off, lj & LEN_MASK)) {
+            found = idA[k]; break;
+          }
         }
         idB[j] = found ? found : 0x80000000u;
       }
@@ -617,10 +831,10 @@ static int diff_lockstep_json(const uint8_t *buf,
       if (reached_eof) {
         int32_t suf = 0;
         while (suf < sync_ia && suf < sync_ib && idA[sync_ia - 1 - suf] == idB[sync_ib - 1 - suf]) suf++;
-        myers_gap(&ctx, idA, sync_ia - suf, idB, sync_ib - suf, myers_scratch);
+        if (!myers_gap(&ctx, idA, sync_ia - suf, idB, sync_ib - suf, myers_scratch)) return 0;
         if (suf > 0) emit_run(&ctx, OP_KEEP, suf);
       } else {
-        myers_gap(&ctx, idA, sync_ia, idB, sync_ib, myers_scratch);
+        if (!myers_gap(&ctx, idA, sync_ia, idB, sync_ib, myers_scratch)) return 0;
       }
 
       int32_t o = 0, p = 0; uint32_t r = 0;
@@ -653,7 +867,7 @@ static int diff_lockstep_json(const uint8_t *buf,
           hb.active = 1;
           hb.hunk_old_start = abs_o - lead; hb.hunk_new_start = abs_p - lead;
           hb.hunk_old_end = hb.hunk_old_start; hb.hunk_new_end = hb.hunk_new_start;
-          hb.len = 0;
+          hb.len = 0; hb.total_bytes = 0;
           LineSpan lead_lines[3];
           int32_t from_win = del_start < lead ? del_start : lead;
           int32_t from_before = lead - from_win;
@@ -691,8 +905,8 @@ static int diff_lockstep_json(const uint8_t *buf,
     }
     int32_t need = 3 - emitted;
     if (need > 0 && suffix_lines > 0) {
-      uint32_t sp = oldEnd; LineSpan tmpL[3]; uint64_t tmpH[3];
-      int32_t sc = scan_k_json_lines(buf, oldEnd, origOldEnd, tmpL, tmpH, (uint32_t)need, &sp);
+      uint32_t sp = oldEnd; LineSpan tmpL[3];
+      int32_t sc = scan_k_json_lines(buf, oldEnd, origOldEnd, tmpL, NULL, (uint32_t)need, &sp);
       if (sc < 0) return 0;
       for (int32_t t = 0; t < sc && t < need; t++) {
         hb_push(&hb, '=', tmpL[t]); hb.hunk_old_end++; hb.hunk_new_end++;
@@ -702,9 +916,9 @@ static int diff_lockstep_json(const uint8_t *buf,
   }
   lineA += suffix_lines;
   lineB += suffix_lines;
-  out_byte('"');
-  if (is_last) out_byte(']');
-  if (g_out_overflow || hb.overflow) return 0;
+  if (g_out_pos + 4u > g_out_cap || g_out_overflow || hb.overflow) return 0;
+  g_out_buf[g_out_pos++] = '"';
+  if (is_last) g_out_buf[g_out_pos++] = ']';
 
   uint32_t body_end = g_out_pos;
   uint8_t hdr[96];
@@ -719,7 +933,7 @@ static int diff_lockstep_json(const uint8_t *buf,
 
   uint32_t hlen = (uint32_t)(hp - hdr);
   uint32_t start_off = HEADER_RESERVE - hlen;
-  copy_bytes(g_out_buf + start_off, hdr, hlen);
+  copy_bytes_fast(g_out_buf + start_off, hdr, hlen);
   g_out_start = g_out_ptr + start_off;
   g_out_len = body_end - start_off;
   return 1;

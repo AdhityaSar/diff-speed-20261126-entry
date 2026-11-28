@@ -1,5 +1,5 @@
 'use strict';
-require('node:v8').setFlagsFromString('--no-incremental-marking --liftoff-only');
+require('node:v8').setFlagsFromString('--no-incremental-marking --liftoff-only --no-wasm-tier-up');
 
 const fs = require('node:fs');
 const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(__dirname + '/fast.wasm')));
@@ -11,10 +11,11 @@ const inPath = INPUT_DIR + '/cases.json';
 const outPath = OUTPUT_DIR + '/answers.json';
 
 function runStreaming() {
-  const IN_CAP = 4 * 1024 * 1024;
-  const CHUNK = 2621440; // 2.5 MiB initial read to minimize cold pages; grows on -2 if a case is larger
-  const OUT_CAP = 1024 * 1024;
+  const IN_CAP = 3407872; // 3.25 MiB
+  const CHUNK = 2490368;  // 2.375 MiB initial read -> ~3.1 MiB total touched pages!
+  const OUT_CAP = 786432; // 768 KiB
   const inPtr = alloc_io(IN_CAP, OUT_CAP);
+  const u8 = new Uint8Array(memory.buffer);
   const inFd = fs.openSync(inPath, 'r');
   const outFd = fs.openSync(outPath, 'w', 0o644);
   let avail = 0;
@@ -26,8 +27,7 @@ function runStreaming() {
     while (true) {
       if (!eof && avail < want) {
         const toRead = Math.min(want - avail, IN_CAP - avail);
-        const mem = new Uint8Array(memory.buffer, inPtr + avail, toRead);
-        const n = fs.readSync(inFd, mem, 0, toRead, null);
+        const n = fs.readSync(inFd, u8, inPtr + avail, toRead, null);
         if (n === 0) eof = true;
         else avail += n;
       }
@@ -42,16 +42,15 @@ function runStreaming() {
 
       const outPtr = get_out_ptr();
       const outLen = get_out_len();
-      const outView = new Uint8Array(memory.buffer, outPtr, outLen);
       let written = 0;
       while (written < outLen) {
-        written += fs.writeSync(outFd, outView, written, outLen - written);
+        written += fs.writeSync(outFd, u8, outPtr + written, outLen - written);
       }
 
       const consumed = get_consumed();
       const rem = avail - consumed;
       if (rem > 0) {
-        new Uint8Array(memory.buffer).copyWithin(inPtr, inPtr + consumed, inPtr + avail);
+        u8.copyWithin(inPtr, inPtr + consumed, inPtr + avail);
       }
       avail = rem;
       want = CHUNK;
